@@ -1,0 +1,50 @@
+[package]
+name = "laravel-skeleton"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = ":package_description"
+authors = [":author_name <:author_email>"]
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/:vendor_slug/laravel-skeleton"
+keywords = ["laravel"]
+include = [
+    "src/**",
+    # <migrations>
+    "build.rs",
+    "database/migrations/**",
+    # </migrations>
+    # <views>
+    "resources/views/**",
+    # </views>
+    # <assets>
+    "public/**",
+    # </assets>
+    "Cargo.toml",
+    "README.md",
+    "LICENSE.md",
+]
+
+[dependencies]
+# Keep default features off so installing this package doesn't force Inertia or
+# MiniJinja onto every application. Enable only the features your package uses.
+laravel-rust = { version = "0.3", default-features = false, features = [
+    # <migrations>
+    "database",
+    # </migrations>
+] }
+
+# Features only your tests need go here, so they're never pulled into
+# applications that install the package.
+[dev-dependencies]
+laravel-rust = { version = "0.3", default-features = false, features = [
+    # <views>
+    # Renders the package's `.html` views; applications bring their own engine.
+    "minijinja",
+    # </views>
+    # <migrations>
+    # Runs the package's migrations against in-memory SQLite.
+    "database-sqlite",
+    # </migrations>
+] }

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+#
+# Prepares an Amp orb for working on this package: installs the stable Rust
+# toolchain with rustfmt and clippy, then compiles the dependencies so the
+# first `cargo clippy` and `cargo test` only build the package itself.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+step() { printf '\n==> %s\n' "$*"; }
+timed() {
+    local start=$SECONDS
+    "$@"
+    printf '    (%ss)\n' "$((SECONDS - start))"
+}
+
+export PATH="$HOME/.cargo/bin:$PATH"
+
+if ! command -v rustup >/dev/null 2>&1; then
+    step "Installing rustup"
+    timed bash -c 'curl --proto "=https" --tlsv1.2 -sSf --compressed https://sh.rustup.rs |
+        sh -s -- -y --no-modify-path --profile minimal --default-toolchain none'
+fi
+
+# Amp keeps the PATH directories ~/.bash_profile adds, so new shells find cargo.
+marker='# Rust toolchain (added by .agents/setup)'
+if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\nexport PATH="$HOME/.cargo/bin:$PATH"\n' "$marker" >>"$HOME/.bash_profile"
+fi
+
+step "Installing the stable toolchain"
+timed rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+rustup default stable
+rustc --version
+
+step "Compiling dependencies"
+timed cargo clippy --all-targets --quiet
+timed cargo test --no-run --quiet
