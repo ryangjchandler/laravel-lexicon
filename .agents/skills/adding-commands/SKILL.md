@@ -15,16 +15,16 @@ Commands live in `src/console/`, one file per command. `app.discover(env!("CARGO
 use laravel::config::Section;
 use laravel::console::{Console, command};
 
-use crate::SkeletonConfig;
+use crate::LexiconConfig;
 
 /// Print the configured greeting.
-#[command("skeleton:greet")]
+#[command("lexicon:greet")]
 pub async fn greet(
     /// Print it this many times.
     #[arg(long, default_value_t = 1)]
     times: u32,
     console: &mut Console,
-    config: Section<SkeletonConfig>,
+    config: Section<LexiconConfig>,
 ) {
     for _ in 0..times {
         console.line(&config.greeting);
@@ -32,14 +32,14 @@ pub async fn greet(
 }
 ```
 
-The doc comment is the command's help text, and parameters are parsed by clap: plain parameters are positional arguments, and `#[arg(long)]` makes an option. Name every command `skeleton:<action>`, because an application's command with the same name replaces the package's.
+The doc comment is the command's help text, and parameters are parsed by clap: plain parameters are positional arguments, and `#[arg(long)]` makes an option. Name every command `lexicon:<action>`, because an application's command with the same name replaces the package's.
 
 3. Test it in `tests/package.rs`. `console.line` writes to stdout; `console.info` and `console.success` write to stderr, so assert those with `assert_error_output_contains`:
 
 ```rust
 #[laravel::test(app = create)]
 async fn the_greet_command_prints_the_greeting(app: Application) {
-    app.command("skeleton:greet --times=2")
+    app.command("lexicon:greet --times=2")
         .await
         .assert_successful()
         .assert_output_contains("Hello");
@@ -51,7 +51,7 @@ async fn the_greet_command_prints_the_greeting(app: Application) {
 To run a command on a schedule, register it in `register` in `src/provider.rs`. It runs whenever the application runs its scheduler:
 
 ```rust
-app.schedule().command("skeleton:prune").daily_at("03:00");
+app.schedule().command("lexicon:prune").daily_at("03:00");
 ```
 
 Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
