@@ -5,7 +5,7 @@
 //! replace a newer one, so applying writes in any order, or twice, ends in the same state.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 use laravel::search::{Filter, Index, Operator, Ranking, Search, Sort};
 use serde::{Deserialize, Serialize};
@@ -51,9 +51,14 @@ pub(crate) struct Snapshot {
 }
 
 /// One index's documents, and the inverted index of their text, built on the first search.
+///
+/// Each document lives in a numbered slot, which the inverted index numbers its postings by, so
+/// a search finds documents without hashing keys.
 #[derive(Default)]
 pub(crate) struct Collection {
-    entries: HashMap<String, Entry>,
+    slots: Vec<Option<Entry>>,
+    free: Vec<u32>,
+    by_id: HashMap<String, u32>,
     flushed: Option<Ulid>,
     text: Option<TextIndex>,
 }
@@ -63,10 +68,18 @@ fn id(key: &Json) -> String {
     key.to_string()
 }
 
+/// A document that a search found, with the values it orders by.
+struct Hit<'a> {
+    entry: &'a Entry,
+    score: f32,
+    values: Vec<&'a Json>,
+    sorts: &'a [Sort],
+}
+
 impl Collection {
     /// Whether the collection holds nothing, not even a deletion.
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.flushed.is_none()
+        self.by_id.is_empty() && self.flushed.is_none()
     }
 
     /// Apply `change`, written at `version`.
@@ -99,6 +112,8 @@ impl Collection {
         if let Some(flushed) = snapshot.flushed {
             self.flush(flushed);
         }
+        self.slots.reserve(snapshot.entries.len());
+        self.by_id.reserve(snapshot.entries.len());
         for entry in snapshot.entries {
             self.put(entry);
         }
@@ -110,8 +125,9 @@ impl Collection {
         Snapshot {
             flushed: self.flushed,
             entries: self
-                .entries
-                .values()
+                .slots
+                .iter()
+                .flatten()
                 .filter(|entry| entry.fields.is_some() || entry.version >= forget_before)
                 .cloned()
                 .collect(),
@@ -123,20 +139,31 @@ impl Collection {
             return;
         }
         let id = id(&entry.key);
-        if self
-            .entries
-            .get(&id)
-            .is_some_and(|current| current.version >= entry.version)
-        {
-            return;
-        }
-        if let Some(text) = &mut self.text {
-            match &entry.fields {
-                Some(fields) => text.insert(&id, fields),
-                None => text.remove(&id),
+        let slot = match self.by_id.get(&id) {
+            Some(slot) => {
+                let current = self.slots[*slot as usize].as_ref();
+                if current.is_some_and(|current| current.version >= entry.version) {
+                    return;
+                }
+                if let Some(text) = &mut self.text {
+                    text.remove(*slot);
+                }
+                *slot
             }
+            None => {
+                let slot = self.free.pop().unwrap_or_else(|| {
+                    self.slots.push(None);
+                    u32::try_from(self.slots.len() - 1)
+                        .expect("an index holds fewer than 4 billion documents")
+                });
+                self.by_id.insert(id, slot);
+                slot
+            }
+        };
+        if let (Some(text), Some(fields)) = (&mut self.text, &entry.fields) {
+            text.insert(slot, fields);
         }
-        self.entries.insert(id, entry);
+        self.slots[slot as usize] = Some(entry);
     }
 
     fn flush(&mut self, version: Ulid) {
@@ -144,94 +171,178 @@ impl Collection {
             return;
         }
         self.flushed = Some(version);
-        let text = &mut self.text;
-        self.entries.retain(|id, entry| {
-            let keep = entry.version > version;
-            if !keep && let Some(text) = text.as_mut() {
-                text.remove(id);
+        for (slot, held) in self.slots.iter_mut().enumerate() {
+            let Some(entry) = held else {
+                continue;
+            };
+            if entry.version > version {
+                continue;
             }
-            keep
-        });
+            let slot = u32::try_from(slot).unwrap_or(u32::MAX);
+            if let Some(text) = &mut self.text {
+                text.remove(slot);
+            }
+            self.by_id.remove(&id(&entry.key));
+            *held = None;
+            self.free.push(slot);
+        }
     }
 
     /// Whether a search of `fields` can run under a shared lock: it has no terms, or the inverted
-    /// index is built for those fields.
+    /// index is built for those fields and holds every word in order.
     pub(crate) fn ready(&self, search: &Search, fields: &[TextField]) -> bool {
         search.terms.trim().is_empty()
             || self
                 .text
                 .as_ref()
-                .is_some_and(|text| text.fields() == fields)
+                .is_some_and(|text| text.fields() == fields && text.is_sorted())
     }
 
-    /// Build the inverted index of `fields`, again when the model's text marks changed.
+    /// Build the inverted index of `fields`, again when the model's text marks changed, and put
+    /// new words in order.
     pub(crate) fn prepare(&mut self, fields: &[TextField]) {
         if self
             .text
             .as_ref()
-            .is_some_and(|text| text.fields() == fields)
+            .is_none_or(|text| text.fields() != fields)
         {
-            return;
-        }
-        let mut text = TextIndex::new(fields.to_vec());
-        for (id, entry) in &self.entries {
-            if let Some(values) = &entry.fields {
-                text.insert(id, values);
+            let mut text = TextIndex::new(fields.to_vec());
+            for (slot, entry) in self.slots.iter().enumerate() {
+                if let Some(values) = entry.as_ref().and_then(|entry| entry.fields.as_ref()) {
+                    text.insert(u32::try_from(slot).unwrap_or(u32::MAX), values);
+                }
             }
+            self.text = Some(text);
         }
-        self.text = Some(text);
+        if let Some(text) = &mut self.text {
+            text.sort();
+        }
     }
 
     /// The keys of the documents that match `search`, in order, with the total that match and a
     /// response that lists each hit's score. Call [`prepare`](Self::prepare) first.
     pub(crate) fn search(&self, index: &Index, search: &Search) -> (Vec<Json>, u64, Json) {
-        let candidates: Vec<(&str, f32)> = if search.terms.trim().is_empty() {
-            self.entries
-                .iter()
-                .filter(|(_, entry)| entry.fields.is_some())
-                .map(|(id, _)| (id.as_str(), 0.0))
-                .collect()
+        let candidates: Box<dyn Iterator<Item = (u32, f32)>> = if search.terms.trim().is_empty() {
+            Box::new(
+                (0..self.slots.len()).map(|slot| (u32::try_from(slot).unwrap_or(u32::MAX), 0.0)),
+            )
         } else {
-            self.text
-                .as_ref()
-                .map(|text| text.search(&search.terms))
-                .unwrap_or_default()
+            Box::new(
+                self.text
+                    .as_ref()
+                    .map(|text| text.search(&search.terms))
+                    .unwrap_or_default()
+                    .into_iter(),
+            )
         };
 
-        let mut found: Vec<(&Entry, f32)> = candidates
-            .into_iter()
-            .filter_map(|(id, score)| {
-                let entry = self.entries.get(id)?;
-                let fields = entry.fields.as_ref()?;
-                let passes = search
-                    .filters
-                    .iter()
-                    .all(|filter| passes(filter, value(index, entry, fields, &filter.field)));
-                passes.then_some((entry, score))
-            })
-            .collect();
-        // The application's orders come first, then relevance, then the newest keys, as the
-        // `database` engine orders...
-        found.sort_by(|(left, left_score), (right, right_score)| {
-            order(index, &search.sort, left, right)
-                .then_with(|| right_score.total_cmp(left_score))
-                .then_with(|| compare(&right.key, &left.key))
-        });
-
-        let total = found.len() as u64;
         let offset = usize::try_from(search.offset).unwrap_or(usize::MAX);
         let limit = usize::try_from(search.limit.unwrap_or(DEFAULT_LIMIT)).unwrap_or(usize::MAX);
-        let page: Vec<(&Entry, f32)> = found.into_iter().skip(offset).take(limit).collect();
-        let keys = page.iter().map(|(entry, _)| entry.key.clone()).collect();
+        let end = offset.saturating_add(limit);
+
+        // Count every match, and keep only the page and what comes before it: the heap holds the
+        // best `end` hits with the worst on top, so most matches are dropped after one comparison
+        // and without allocating...
+        let mut total = 0_u64;
+        let mut best: BinaryHeap<Hit<'_>> = BinaryHeap::with_capacity(end.min(4096) + 1);
+        let mut scratch: Vec<&Json> = Vec::with_capacity(search.sort.len());
+        for (slot, score) in candidates {
+            let Some(entry) = self.slots.get(slot as usize).and_then(Option::as_ref) else {
+                continue;
+            };
+            let Some(fields) = entry.fields.as_ref() else {
+                continue;
+            };
+            if !search
+                .filters
+                .iter()
+                .all(|filter| passes(filter, value(index, entry, fields, &filter.field)))
+            {
+                continue;
+            }
+            total += 1;
+            if end == 0 {
+                continue;
+            }
+            scratch.clear();
+            scratch.extend(
+                search
+                    .sort
+                    .iter()
+                    .map(|sort| value(index, entry, fields, &sort.field)),
+            );
+            let hit = Hit {
+                entry,
+                score,
+                values: std::mem::take(&mut scratch),
+                sorts: &search.sort,
+            };
+            if best.len() == end {
+                let mut worst = best.peek_mut().expect("the heap is full");
+                if hit >= *worst {
+                    scratch = hit.values;
+                    continue;
+                }
+                scratch = std::mem::replace(&mut *worst, hit).values;
+            } else {
+                best.push(hit);
+            }
+        }
+
+        let found = best.into_sorted_vec();
+        let page = found.get(offset..).unwrap_or_default();
+        let keys = page.iter().map(|hit| hit.entry.key.clone()).collect();
         let raw = json!({
             "hits": page
                 .iter()
-                .map(|(entry, score)| json!({ "key": entry.key, "score": score }))
+                .map(|hit| json!({ "key": hit.entry.key, "score": hit.score }))
                 .collect::<Vec<_>>(),
             "total": total,
         });
 
         (keys, total, raw)
+    }
+}
+
+impl Hit<'_> {
+    /// Where the hit comes in the results: the application's orders first, then relevance, then
+    /// the newest keys, as the `database` engine orders.
+    fn order(&self, other: &Self) -> Ordering {
+        self.sorts
+            .iter()
+            .zip(self.values.iter().zip(&other.values))
+            .map(|(sort, (left, right))| {
+                let ordering = compare(left, right);
+                if sort.descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            })
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| other.score.total_cmp(&self.score))
+            .then_with(|| compare(&other.entry.key, &self.entry.key))
+    }
+}
+
+impl PartialEq for Hit<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.order(other).is_eq()
+    }
+}
+
+impl Eq for Hit<'_> {}
+
+impl PartialOrd for Hit<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Hit<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.order(other)
     }
 }
 
@@ -282,27 +393,6 @@ fn value<'a>(
         return &entry.key;
     }
     fields.get(field).unwrap_or(&Json::Null)
-}
-
-fn order(index: &Index, sorts: &[Sort], left: &Entry, right: &Entry) -> Ordering {
-    let (Some(left_fields), Some(right_fields)) = (&left.fields, &right.fields) else {
-        return Ordering::Equal;
-    };
-    sorts
-        .iter()
-        .map(|sort| {
-            let ordering = compare(
-                value(index, left, left_fields, &sort.field),
-                value(index, right, right_fields, &sort.field),
-            );
-            if sort.descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        })
-        .find(|ordering| ordering.is_ne())
-        .unwrap_or(Ordering::Equal)
 }
 
 fn passes(filter: &Filter, value: &Json) -> bool {

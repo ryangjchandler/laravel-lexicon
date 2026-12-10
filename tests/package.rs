@@ -100,6 +100,7 @@ async fn searches_match_every_word_and_treat_the_last_as_a_prefix() -> laravel::
         )
         .await?;
         let ramen = post("Weeknight ramen", "A quick broth at home.", "soup", 5).await?;
+        let scones = post("Cheddar scones", "Bake until golden.", "bread", 1).await?;
 
         assert_eq!(Post::search("carbonara").keys().await?, [carbonara.id]);
         assert_eq!(Post::search("CARBON").keys().await?, [carbonara.id]);
@@ -109,6 +110,10 @@ async fn searches_match_every_word_and_treat_the_last_as_a_prefix() -> laravel::
         assert!(Post::search("carbonara ramen").keys().await?.is_empty());
         // Only the last word is a prefix...
         assert!(Post::search("carb home").keys().await?.is_empty());
+        // A prefix finds every word it starts, here "cheese" and "cheddar"...
+        let mut found = Post::search("ch").keys().await?;
+        found.sort_unstable();
+        assert_eq!(found, [carbonara.id, scones.id]);
 
         Ok(())
     })

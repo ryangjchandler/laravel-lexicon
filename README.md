@@ -93,7 +93,7 @@ Application::configure()
 
 ## Limits
 
-- **Every server holds each index it searches in memory.** That suits indexes of up to a few hundred thousand rows. A search for a whole word takes under a millisecond on 100,000 documents. A short prefix that matches most of the index takes longer, about 35 ms when it matches 97,000 documents. A process builds its index on its first search, which takes a few seconds at that size.
+- **Every server holds each index it searches in memory.** That suits indexes of up to a few hundred thousand rows. On 100,000 documents, a page of results for a whole word takes under half a millisecond. A short prefix that matches nearly every document takes about 5 ms, or 20 ms when ordered by a field. A search without terms checks every document's filters, which takes about 25 ms. A process loads and builds its index on its first search, which takes about a second at that size.
 - **Semantic and hybrid search aren't supported yet.** `semantic()`, `hybrid()`, and engine `options` fail with an error that says so. `raw()` returns each hit's key and score, and the total.
 - **There's no typo tolerance yet.**
 - **Ticks run in servers and queue workers.** A long-running console command that searches sees other processes' writes only if it runs ticks, with `#[command(.., long_running, with_ticks)]`. You may also call `Lexicon::refresh` yourself through `Inject<laravel_lexicon::Lexicon>`.
@@ -106,6 +106,12 @@ To work on Lexicon itself:
 
 ```shell
 cargo test
+```
+
+To benchmark searches on 100,000 generated documents:
+
+```shell
+cargo test --release --test bench -- --ignored --nocapture
 ```
 
 ## License
