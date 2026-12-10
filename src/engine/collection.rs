@@ -1,21 +1,31 @@
-//! One index's documents in memory, and the search that runs over them.
+//! One index's documents in memory: the segments it loaded, a memtable of the writes since, and
+//! the search that runs over both.
 //!
-//! Every write carries a version, a ULID, and a document keeps the newest write it has seen. A
-//! write that arrives late, such as one another process stored a moment before this one, can't
-//! replace a newer one, so applying writes in any order, or twice, ends in the same state.
+//! Every write carries a version, a ULID, and each key resolves to its newest copy, wherever it
+//! is. A write that arrives late, such as one another process stored a moment before this one,
+//! can't replace a newer one, so applying writes in any order, or twice, ends in the same state.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry as Slot;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 
 use laravel::search::{Filter, Index, Operator, Ranking, Search, Sort};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use ulid::Ulid;
 
-use super::text::{TextField, TextIndex};
+use super::codec::corrupt;
+use super::segment::{Schema, Segment};
+use super::text::{self, TextIndex};
 
 /// How many results a search returns without `limit`, as the framework's engines do.
 const DEFAULT_LIMIT: u64 = 1000;
+
+/// The source number of the memtable, after every segment's.
+const MEMTABLE: u32 = u32::MAX;
+
+static NULL: Json = Json::Null;
 
 /// A document as Lexicon stores it: its key, its marked fields, and the version that wrote it.
 /// A deleted document keeps its version without fields, so an older write can't bring it back.
@@ -41,26 +51,26 @@ pub(crate) enum Change {
     Flush,
 }
 
-/// Everything an index holds, as a snapshot stores it.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Snapshot {
-    #[serde(default)]
-    pub flushed: Option<Ulid>,
-    #[serde(default)]
-    pub entries: Vec<Entry>,
+/// Where a key's newest copy is: a segment's slot, or the memtable's.
+#[derive(Clone, Copy)]
+struct Location {
+    source: u32,
+    slot: u32,
+    version: Ulid,
 }
 
-/// One index's documents, and the inverted index of their text, built on the first search.
-///
-/// Each document lives in a numbered slot, which the inverted index numbers its postings by, so
-/// a search finds documents without hashing keys.
-#[derive(Default)]
+/// One index's documents.
 pub(crate) struct Collection {
-    slots: Vec<Option<Entry>>,
+    schema: Schema,
+    segments: Vec<Arc<Segment>>,
+    /// Whether each slot of each segment holds its key's newest copy.
+    live: Vec<Vec<bool>>,
+    /// The writes since the segments, one slot per key.
+    memtable: Vec<Option<Entry>>,
     free: Vec<u32>,
-    by_id: HashMap<String, u32>,
+    text: TextIndex,
+    latest: HashMap<String, Location>,
     flushed: Option<Ulid>,
-    text: Option<TextIndex>,
 }
 
 /// The identity of a key in the collection: its JSON, so `5` and `"5"` stay apart.
@@ -68,18 +78,99 @@ fn id(key: &Json) -> String {
     key.to_string()
 }
 
+/// Where a search reads a field it filters or orders by.
+#[derive(Clone, Copy)]
+enum Field {
+    Key,
+    Column(usize),
+    Missing,
+}
+
+/// A document a search reads.
+#[derive(Clone, Copy)]
+enum Doc<'a> {
+    Memtable(&'a Json, &'a Map<String, Json>),
+    Segment(&'a Segment, usize),
+}
+
+impl<'a> Doc<'a> {
+    fn value(&self, field: Field, schema: &'a Schema) -> &'a Json {
+        match (*self, field) {
+            (Doc::Memtable(key, _), Field::Key) => key,
+            (Doc::Memtable(_, fields), Field::Column(column)) => {
+                fields.get(&schema.columns[column]).unwrap_or(&NULL)
+            }
+            (Doc::Segment(segment, slot), Field::Key) => &segment.keys[slot],
+            (Doc::Segment(segment, slot), Field::Column(column)) => &segment.columns[column][slot],
+            (_, Field::Missing) => &NULL,
+        }
+    }
+}
+
 /// A document that a search found, with the values it orders by.
 struct Hit<'a> {
-    entry: &'a Entry,
+    key: &'a Json,
     score: f32,
     values: Vec<&'a Json>,
     sorts: &'a [Sort],
 }
 
 impl Collection {
+    /// The documents of `segments`, each key at its newest copy, without those written at or
+    /// before `flushed`.
+    pub(crate) fn new(schema: Schema, segments: Vec<Arc<Segment>>, flushed: Option<Ulid>) -> Self {
+        let mut live: Vec<Vec<bool>> = segments
+            .iter()
+            .map(|segment| vec![false; segment.len()])
+            .collect();
+        let mut latest: HashMap<String, Location> =
+            HashMap::with_capacity(segments.iter().map(|segment| segment.len()).sum());
+        for (source, segment) in segments.iter().enumerate() {
+            for (slot, version) in segment.versions.iter().enumerate() {
+                if flushed.is_some_and(|flushed| *version <= flushed) {
+                    continue;
+                }
+                let location = Location {
+                    source: source as u32,
+                    slot: slot as u32,
+                    version: *version,
+                };
+                match latest.entry(id(&segment.keys[slot])) {
+                    Slot::Occupied(mut current) => {
+                        if current.get().version >= *version {
+                            continue;
+                        }
+                        let older = current.insert(location);
+                        live[older.source as usize][older.slot as usize] = false;
+                    }
+                    Slot::Vacant(vacant) => {
+                        vacant.insert(location);
+                    }
+                }
+                live[source][slot] = true;
+            }
+        }
+
+        Self {
+            text: TextIndex::new(schema.text.clone()),
+            schema,
+            segments,
+            live,
+            memtable: Vec::new(),
+            free: Vec::new(),
+            latest,
+            flushed,
+        }
+    }
+
     /// Whether the collection holds nothing, not even a deletion.
     pub(crate) fn is_empty(&self) -> bool {
-        self.by_id.is_empty() && self.flushed.is_none()
+        self.latest.is_empty() && self.segments.is_empty() && self.flushed.is_none()
+    }
+
+    /// The version at or before which every document is removed, if the index was flushed.
+    pub(crate) const fn flushed(&self) -> Option<Ulid> {
+        self.flushed
     }
 
     /// Apply `change`, written at `version`.
@@ -107,63 +198,47 @@ impl Collection {
         }
     }
 
-    /// Merge a snapshot, keeping the newer version of each document.
-    pub(crate) fn merge(&mut self, snapshot: Snapshot) {
-        if let Some(flushed) = snapshot.flushed {
-            self.flush(flushed);
-        }
-        self.slots.reserve(snapshot.entries.len());
-        self.by_id.reserve(snapshot.entries.len());
-        for entry in snapshot.entries {
-            self.put(entry);
-        }
-    }
-
-    /// The collection as a snapshot, leaving out deletions older than `forget_before`, which no
-    /// late write can still be racing.
-    pub(crate) fn snapshot(&self, forget_before: Ulid) -> Snapshot {
-        Snapshot {
-            flushed: self.flushed,
-            entries: self
-                .slots
-                .iter()
-                .flatten()
-                .filter(|entry| entry.fields.is_some() || entry.version >= forget_before)
-                .cloned()
-                .collect(),
-        }
-    }
-
     fn put(&mut self, entry: Entry) {
         if self.flushed.is_some_and(|flushed| entry.version <= flushed) {
             return;
         }
         let id = id(&entry.key);
-        let slot = match self.by_id.get(&id) {
-            Some(slot) => {
-                let current = self.slots[*slot as usize].as_ref();
-                if current.is_some_and(|current| current.version >= entry.version) {
-                    return;
-                }
-                if let Some(text) = &mut self.text {
-                    text.remove(*slot);
-                }
-                *slot
-            }
-            None => {
-                let slot = self.free.pop().unwrap_or_else(|| {
-                    self.slots.push(None);
-                    u32::try_from(self.slots.len() - 1)
-                        .expect("an index holds fewer than 4 billion documents")
-                });
-                self.by_id.insert(id, slot);
+        let slot = match self.latest.get(&id).copied() {
+            Some(current) if current.version >= entry.version => return,
+            Some(Location {
+                source: MEMTABLE,
+                slot,
+                ..
+            }) => {
+                self.text.remove(slot);
                 slot
             }
+            Some(Location { source, slot, .. }) => {
+                self.live[source as usize][slot as usize] = false;
+                self.allocate()
+            }
+            None => self.allocate(),
         };
-        if let (Some(text), Some(fields)) = (&mut self.text, &entry.fields) {
-            text.insert(slot, fields);
+        if let Some(fields) = &entry.fields {
+            self.text.insert(slot, fields);
         }
-        self.slots[slot as usize] = Some(entry);
+        self.latest.insert(
+            id,
+            Location {
+                source: MEMTABLE,
+                slot,
+                version: entry.version,
+            },
+        );
+        self.memtable[slot as usize] = Some(entry);
+    }
+
+    fn allocate(&mut self) -> u32 {
+        self.free.pop().unwrap_or_else(|| {
+            self.memtable.push(None);
+            u32::try_from(self.memtable.len() - 1)
+                .expect("a memtable holds fewer than 4 billion documents")
+        })
     }
 
     fn flush(&mut self, version: Ulid) {
@@ -171,69 +246,108 @@ impl Collection {
             return;
         }
         self.flushed = Some(version);
-        for (slot, held) in self.slots.iter_mut().enumerate() {
-            let Some(entry) = held else {
-                continue;
-            };
-            if entry.version > version {
-                continue;
+        let Self {
+            latest,
+            memtable,
+            free,
+            text,
+            live,
+            ..
+        } = self;
+        latest.retain(|_, location| {
+            if location.version > version {
+                return true;
             }
-            let slot = u32::try_from(slot).unwrap_or(u32::MAX);
-            if let Some(text) = &mut self.text {
-                text.remove(slot);
+            if location.source == MEMTABLE {
+                text.remove(location.slot);
+                memtable[location.slot as usize] = None;
+                free.push(location.slot);
+            } else {
+                live[location.source as usize][location.slot as usize] = false;
             }
-            self.by_id.remove(&id(&entry.key));
-            *held = None;
-            self.free.push(slot);
-        }
+            false
+        });
     }
 
-    /// Whether a search of `fields` can run under a shared lock: it has no terms, or the inverted
-    /// index is built for those fields and holds every word in order.
-    pub(crate) fn ready(&self, search: &Search, fields: &[TextField]) -> bool {
-        search.terms.trim().is_empty()
-            || self
-                .text
-                .as_ref()
-                .is_some_and(|text| text.fields() == fields && text.is_sorted())
+    /// The memtable's documents and deletions, which compaction writes as a segment.
+    pub(crate) fn memtable(&self) -> Vec<Entry> {
+        self.memtable.iter().flatten().cloned().collect()
     }
 
-    /// Build the inverted index of `fields`, again when the model's text marks changed, and put
-    /// new words in order.
-    pub(crate) fn prepare(&mut self, fields: &[TextField]) {
-        if self
-            .text
-            .as_ref()
-            .is_none_or(|text| text.fields() != fields)
-        {
-            let mut text = TextIndex::new(fields.to_vec());
-            for (slot, entry) in self.slots.iter().enumerate() {
-                if let Some(values) = entry.as_ref().and_then(|entry| entry.fields.as_ref()) {
-                    text.insert(u32::try_from(slot).unwrap_or(u32::MAX), values);
-                }
+    /// Every key's newest copy, from `docs`, each segment's entries in slot order, and from the
+    /// memtable, leaving out deletions older than `forget_before`, which no late write can still
+    /// be racing. A merge of every segment writes them.
+    pub(crate) fn merged(
+        &self,
+        docs: &[Vec<Entry>],
+        forget_before: Ulid,
+    ) -> laravel::Result<Vec<Entry>> {
+        let mut entries = Vec::with_capacity(self.latest.len());
+        for location in self.latest.values() {
+            let entry = if location.source == MEMTABLE {
+                self.memtable[location.slot as usize].as_ref()
+            } else {
+                docs.get(location.source as usize)
+                    .and_then(|docs| docs.get(location.slot as usize))
             }
-            self.text = Some(text);
+            .ok_or_else(corrupt)?;
+            if entry.fields.is_none() && entry.version < forget_before {
+                continue;
+            }
+            entries.push(entry.clone());
         }
-        if let Some(text) = &mut self.text {
-            text.sort();
-        }
+
+        Ok(entries)
+    }
+
+    /// Whether a search can run under a shared lock: it has no terms, or the memtable's words
+    /// are in order.
+    pub(crate) fn ready(&self, search: &Search) -> bool {
+        search.terms.trim().is_empty() || self.text.is_sorted()
+    }
+
+    /// Put the memtable's new words in order.
+    pub(crate) fn prepare(&mut self) {
+        self.text.sort();
     }
 
     /// The keys of the documents that match `search`, in order, with the total that match and a
     /// response that lists each hit's score. Call [`prepare`](Self::prepare) first.
-    pub(crate) fn search(&self, index: &Index, search: &Search) -> (Vec<Json>, u64, Json) {
-        let candidates: Box<dyn Iterator<Item = (u32, f32)>> = if search.terms.trim().is_empty() {
-            Box::new(
-                (0..self.slots.len()).map(|slot| (u32::try_from(slot).unwrap_or(u32::MAX), 0.0)),
-            )
-        } else {
-            Box::new(
-                self.text
-                    .as_ref()
-                    .map(|text| text.search(&search.terms))
-                    .unwrap_or_default()
-                    .into_iter(),
-            )
+    pub(crate) fn search(
+        &self,
+        index: &Index,
+        search: &Search,
+        weights: &[f32],
+    ) -> (Vec<Json>, u64, Json) {
+        let locate = |name: &str| {
+            if name == index.key {
+                Field::Key
+            } else {
+                self.schema
+                    .columns
+                    .iter()
+                    .position(|column| column == name)
+                    .map_or(Field::Missing, Field::Column)
+            }
+        };
+        let filters: Vec<(&Filter, Field)> = search
+            .filters
+            .iter()
+            .map(|filter| (filter, locate(&filter.field)))
+            .collect();
+        let sorts: Vec<Field> = search.sort.iter().map(|sort| locate(&sort.field)).collect();
+
+        // A document that's alive, or `None`...
+        let document = |source: u32, slot: u32| -> Option<Doc<'_>> {
+            if source == MEMTABLE {
+                let entry = self.memtable.get(slot as usize)?.as_ref()?;
+                Some(Doc::Memtable(&entry.key, entry.fields.as_ref()?))
+            } else {
+                let segment = &self.segments[source as usize];
+                let slot = slot as usize;
+                (self.live[source as usize][slot] && !segment.deleted[slot])
+                    .then_some(Doc::Segment(segment, slot))
+            }
         };
 
         let offset = usize::try_from(search.offset).unwrap_or(usize::MAX);
@@ -245,34 +359,26 @@ impl Collection {
         // and without allocating...
         let mut total = 0_u64;
         let mut best: BinaryHeap<Hit<'_>> = BinaryHeap::with_capacity(end.min(4096) + 1);
-        let mut scratch: Vec<&Json> = Vec::with_capacity(search.sort.len());
-        for (slot, score) in candidates {
-            let Some(entry) = self.slots.get(slot as usize).and_then(Option::as_ref) else {
-                continue;
+        let mut scratch: Vec<&Json> = Vec::with_capacity(sorts.len());
+        let mut consider = |source: u32, slot: u32, score: f32| {
+            let Some(document) = document(source, slot) else {
+                return;
             };
-            let Some(fields) = entry.fields.as_ref() else {
-                continue;
-            };
-            if !search
-                .filters
+            let value = |field| document.value(field, &self.schema);
+            if !filters
                 .iter()
-                .all(|filter| passes(filter, value(index, entry, fields, &filter.field)))
+                .all(|(filter, field)| passes(filter, value(*field)))
             {
-                continue;
+                return;
             }
             total += 1;
             if end == 0 {
-                continue;
+                return;
             }
             scratch.clear();
-            scratch.extend(
-                search
-                    .sort
-                    .iter()
-                    .map(|sort| value(index, entry, fields, &sort.field)),
-            );
+            scratch.extend(sorts.iter().map(|field| value(*field)));
             let hit = Hit {
-                entry,
+                key: document.value(Field::Key, &self.schema),
                 score,
                 values: std::mem::take(&mut scratch),
                 sorts: &search.sort,
@@ -281,21 +387,50 @@ impl Collection {
                 let mut worst = best.peek_mut().expect("the heap is full");
                 if hit >= *worst {
                     scratch = hit.values;
-                    continue;
+                    return;
                 }
                 scratch = std::mem::replace(&mut *worst, hit).values;
             } else {
                 best.push(hit);
             }
+        };
+
+        if search.terms.trim().is_empty() {
+            for (source, segment) in self.segments.iter().enumerate() {
+                for slot in 0..segment.len() {
+                    consider(source as u32, slot as u32, 0.0);
+                }
+            }
+            for slot in 0..self.memtable.len() {
+                consider(MEMTABLE, slot as u32, 0.0);
+            }
+        } else {
+            let indexes: Vec<&TextIndex> = self
+                .segments
+                .iter()
+                .map(|segment| &segment.text)
+                .chain([&self.text])
+                .collect();
+            let found = text::search(&indexes, &search.terms, weights);
+            for (position, hits) in found.into_iter().enumerate() {
+                let source = if position == self.segments.len() {
+                    MEMTABLE
+                } else {
+                    position as u32
+                };
+                for (slot, score) in hits {
+                    consider(source, slot, score);
+                }
+            }
         }
 
         let found = best.into_sorted_vec();
         let page = found.get(offset..).unwrap_or_default();
-        let keys = page.iter().map(|hit| hit.entry.key.clone()).collect();
+        let keys = page.iter().map(|hit| hit.key.clone()).collect();
         let raw = json!({
             "hits": page
                 .iter()
-                .map(|hit| json!({ "key": hit.entry.key, "score": hit.score }))
+                .map(|hit| json!({ "key": hit.key, "score": hit.score }))
                 .collect::<Vec<_>>(),
             "total": total,
         });
@@ -322,7 +457,7 @@ impl Hit<'_> {
             .find(|ordering| ordering.is_ne())
             .unwrap_or(Ordering::Equal)
             .then_with(|| other.score.total_cmp(&self.score))
-            .then_with(|| compare(&other.entry.key, &self.entry.key))
+            .then_with(|| compare(other.key, self.key))
     }
 }
 
@@ -346,8 +481,9 @@ impl Ord for Hit<'_> {
     }
 }
 
-/// The text fields that a search of `index` matches, after checking that Lexicon can run it.
-pub(crate) fn text_fields(index: &Index, search: &Search) -> laravel::Result<Vec<TextField>> {
+/// The weights of the fields that a search of `index` matches as text, in the order of
+/// [`Schema::of`], after checking that Lexicon can run it.
+pub(crate) fn weights(index: &Index, search: &Search) -> laravel::Result<Vec<f32>> {
     if !matches!(search.ranking, Ranking::Text) {
         return Err(laravel::Error::msg(format!(
             "Lexicon doesn't run semantic or hybrid searches yet, so a search of `{}` can't call `semantic` or \
@@ -362,37 +498,20 @@ pub(crate) fn text_fields(index: &Index, search: &Search) -> laravel::Result<Vec
             index.model
         )));
     }
-    let fields: Vec<TextField> = index
+    let weights: Vec<f32> = index
         .fields
         .iter()
         .filter(|field| field.text.is_some())
-        .map(|field| TextField {
-            name: field.name.to_owned(),
-            weight: field.weight.max(1) as f32,
-        })
+        .map(|field| field.weight.max(1) as f32)
         .collect();
-    if fields.is_empty() {
+    if weights.is_empty() {
         return Err(laravel::Error::msg(format!(
             "`{}` has no field that a search matches as text; mark one with `#[search]`",
             index.model
         )));
     }
 
-    Ok(fields)
-}
-
-/// The value of `field` in a document: its key, or a marked field's value, or `null` when the
-/// document was written before the field was marked.
-fn value<'a>(
-    index: &Index,
-    entry: &'a Entry,
-    fields: &'a Map<String, Json>,
-    field: &str,
-) -> &'a Json {
-    if field == index.key {
-        return &entry.key;
-    }
-    fields.get(field).unwrap_or(&Json::Null)
+    Ok(weights)
 }
 
 fn passes(filter: &Filter, value: &Json) -> bool {

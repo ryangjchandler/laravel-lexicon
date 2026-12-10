@@ -1,20 +1,25 @@
-//! The Lexicon search engine: each index's documents in memory, and on a storage disk as a log of
-//! writes and a snapshot that compacts them.
+//! The Lexicon search engine: each index's documents in memory, and on a storage disk as
+//! immutable segments, a manifest that lists them, and a log of the writes since.
 //!
 //! An index lives in `{LEXICON_PATH}/{index}` on `LEXICON_DISK`:
 //!
+//! - `manifest/{version}.json`: the segments that hold the index and the log files they cover.
+//!   The newest manifest counts.
+//! - `segments/{id}.idx` and `segments/{id}.docs`: a segment's built word index and columns, and
+//!   its documents. Segment files never change.
 //! - `log/{version}.json`: one file per write, named by its version, a ULID.
-//! - `snapshots/{version}.json`: every document as of a compaction, which replaces the log files it
-//!   holds. Only the newest snapshot counts.
 //!
 //! A process loads an index from the disk on its first search or write, answers every search from
 //! memory, and applies its own writes to memory as it stores them. It reads other processes'
-//! writes, such as a queue worker's, every `LEXICON_REFRESH_EVERY`.
+//! writes, such as a queue worker's, every `LEXICON_REFRESH_EVERY`. Once enough log files collect,
+//! compaction writes them as a new segment, and merges the segments once there are many.
 
+mod codec;
 mod collection;
+mod segment;
 mod text;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -22,18 +27,45 @@ use laravel::search::{Document, Engine, Hits, Index, Search};
 use laravel::storage::{self, Disk, NotFound};
 use laravel::stream::TryStreamExt;
 use laravel::time::ToSpan;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use ulid::{Generator, Ulid};
 
-use self::collection::{Change, Collection, Snapshot};
+use self::collection::{Change, Collection, Entry};
+use self::segment::{Schema, Segment};
 use crate::LexiconConfig;
 
-/// The largest file Lexicon reads: snapshots hold whole indexes, so they may be large.
+/// The largest file Lexicon reads: segments hold whole indexes, so they may be large.
 const READ_LIMIT: u64 = 1 << 40;
 
-/// How long a snapshot keeps a deleted document's version, so a write older than the deletion
-/// that arrives late can't bring the document back.
+/// How long a merge keeps a deleted document's version, so a write older than the deletion that
+/// arrives late can't bring the document back.
 const KEEP_DELETIONS_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// How long a segment or manifest file stays after the newest manifest stops using it, so a
+/// process still reading an older manifest finds its files.
+const GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// How many segments an index holds before compaction merges them into one.
+const MERGE_AT: usize = 10;
+
+/// The version of the manifest's layout.
+const MANIFEST_FORMAT: u16 = 1;
+
+/// The segments that hold an index, as of one compaction.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Manifest {
+    format: u16,
+    /// Every document written at or before this version is removed.
+    #[serde(default)]
+    flushed: Option<Ulid>,
+    /// The segment IDs, oldest first.
+    #[serde(default)]
+    segments: Vec<String>,
+    /// The log files the segments hold, which the next compaction deletes.
+    #[serde(default)]
+    covered: Vec<String>,
+}
 
 /// Every index this process has loaded, kept in memory and in sync with the storage disk.
 ///
@@ -45,21 +77,41 @@ pub struct Lexicon {
 }
 
 /// One loaded index.
-#[derive(Default)]
 struct Shard {
+    /// What the model's marks ask of the index, which a process's code fixes.
+    schema: Schema,
     state: RwLock<State>,
     /// Held while reading the disk, so one refresh of an index runs at a time.
     refreshing: tokio::sync::Mutex<()>,
 }
 
-#[derive(Default)]
 struct State {
     collection: Collection,
-    /// The log files the collection holds.
-    applied: HashSet<String>,
-    /// The snapshot file the collection holds.
-    snapshot: Option<String>,
+    /// The manifest file the collection holds.
+    manifest: Option<String>,
+    /// The log files that manifest covers.
+    covered: HashSet<String>,
+    /// The segments that manifest lists, oldest first.
+    segments: Vec<(String, Arc<Segment>)>,
+    /// Segments this process built, which a manifest may list next.
+    built: HashMap<String, Arc<Segment>>,
+    /// The changes of the log files no manifest covers yet, by file.
+    logs: BTreeMap<String, (Ulid, Arc<Change>)>,
     loaded: bool,
+}
+
+impl State {
+    fn new(schema: &Schema) -> Self {
+        Self {
+            collection: Collection::new(schema.clone(), Vec::new(), None),
+            manifest: None,
+            covered: HashSet::new(),
+            segments: Vec::new(),
+            built: HashMap::new(),
+            logs: BTreeMap::new(),
+            loaded: false,
+        }
+    }
 }
 
 impl Lexicon {
@@ -74,8 +126,8 @@ impl Lexicon {
     }
 
     /// Read every loaded index's new writes from the disk, and compact an index whose log has
-    /// `LEXICON_COMPACT_AFTER` files or more. Each server and queue worker runs it every
-    /// `LEXICON_REFRESH_EVERY`.
+    /// `LEXICON_COMPACT_AFTER` uncompacted files or more. Each server and queue worker runs it
+    /// every `LEXICON_REFRESH_EVERY`.
     ///
     /// # Errors
     ///
@@ -120,81 +172,126 @@ impl Lexicon {
             .unwrap_or_else(|_| Ulid::new())
     }
 
-    /// The index named `name`, loaded from the disk on first use.
-    async fn shard(&self, name: &str) -> laravel::Result<Arc<Shard>> {
-        let shard = Arc::clone(lock(&self.indexes).entry(name.to_owned()).or_default());
+    /// The index of `index`, loaded from the disk on first use.
+    async fn shard(&self, index: &Index) -> laravel::Result<Arc<Shard>> {
+        let shard = Arc::clone(
+            lock(&self.indexes)
+                .entry(index.name.clone())
+                .or_insert_with(|| {
+                    let schema = Schema::of(index);
+                    Arc::new(Shard {
+                        state: RwLock::new(State::new(&schema)),
+                        schema,
+                        refreshing: tokio::sync::Mutex::new(()),
+                    })
+                }),
+        );
         if !read(&shard.state).loaded {
-            self.load(name, &shard).await?;
+            self.load(&index.name, &shard).await?;
         }
 
         Ok(shard)
     }
 
-    /// Store `change` to the index named `name`, then apply it in memory.
-    async fn write(&self, name: &str, change: Change) -> laravel::Result<()> {
-        let shard = self.shard(name).await?;
+    /// Store `change` to the index, then apply it in memory.
+    async fn write(&self, index: &Index, change: Change) -> laravel::Result<()> {
+        let shard = self.shard(index).await?;
         let version = self.version();
         let file = format!("{version}.json");
         self.disk()?
             .put(
-                &format!("{}/log/{file}", self.dir(name)),
+                &format!("{}/log/{file}", self.dir(&index.name)),
                 serde_json::to_vec(&change)?,
             )
             .await?;
 
         let mut state = write(&shard.state);
         state.collection.apply(version, &change);
-        state.applied.insert(file);
+        state.logs.insert(file, (version, Arc::new(change)));
 
         Ok(())
     }
 
-    /// Read the newest snapshot and the log files the shard doesn't hold yet, returning how many
-    /// log files the index has.
+    /// Read the newest manifest, its segments, and the log files the shard doesn't hold yet,
+    /// returning how many log files no manifest covers.
     async fn load(&self, name: &str, shard: &Shard) -> laravel::Result<usize> {
         let _refreshing = shard.refreshing.lock().await;
         let disk = self.disk()?;
         let dir = self.dir(name);
 
-        let snapshots: Vec<String> = disk
-            .files(&format!("{dir}/snapshots"))
-            .try_collect()
-            .await?;
-        let logs: HashSet<String> = disk
+        let newest = newest_manifest(&disk, &dir).await?;
+        let listed: Vec<String> = disk
             .files(&format!("{dir}/log"))
             .map_ok(|path| file_name(&path))
             .try_collect()
             .await?;
-        let newest = snapshots.iter().map(|path| file_name(path)).max();
 
         // Another process deleted the index...
-        if newest.is_none() && logs.is_empty() {
+        if newest.is_none() && listed.is_empty() {
             let mut state = write(&shard.state);
-            if state.snapshot.is_some() || !state.applied.is_empty() || !state.collection.is_empty()
-            {
-                *state = State::default();
+            if state.manifest.is_some() || !state.collection.is_empty() {
+                *state = State::new(&shard.schema);
             }
             state.loaded = true;
             return Ok(0);
         }
 
-        if let Some(newest) = newest
-            && read(&shard.state).snapshot.as_ref() != Some(&newest)
-            && let Some(bytes) = get(&disk, &format!("{dir}/snapshots/{newest}")).await?
-        {
-            let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
-            let mut state = write(&shard.state);
-            state.collection.merge(snapshot);
-            state.snapshot = Some(newest);
+        let current = read(&shard.state).manifest.clone();
+        let mut rebuild = None;
+        if let Some(file) = newest.filter(|newest| Some(newest) != current.as_ref()) {
+            let bytes = get(&disk, &format!("{dir}/manifest/{file}"))
+                .await?
+                .ok_or_else(|| {
+                    laravel::Error::msg(format!(
+                        "the Lexicon manifest `{dir}/manifest/{file}` disappeared while loading; \
+                         the next refresh reads the newer one"
+                    ))
+                })?;
+            let manifest: Manifest = serde_json::from_slice(&bytes)?;
+            if manifest.format > MANIFEST_FORMAT {
+                return Err(laravel::Error::msg(format!(
+                    "the Lexicon index `{name}` has manifest format {}, which a newer version of Lexicon wrote; \
+                     deploy the newer version to every process",
+                    manifest.format
+                )));
+            }
+            let known: HashMap<String, Arc<Segment>> = {
+                let state = read(&shard.state);
+                state
+                    .segments
+                    .iter()
+                    .map(|(id, segment)| (id.clone(), Arc::clone(segment)))
+                    .chain(
+                        state
+                            .built
+                            .iter()
+                            .map(|(id, segment)| (id.clone(), Arc::clone(segment))),
+                    )
+                    .collect()
+            };
+            let mut segments = Vec::with_capacity(manifest.segments.len());
+            for id in &manifest.segments {
+                let segment = match known.get(id) {
+                    Some(segment) => Arc::clone(segment),
+                    None => Arc::new(fetch_segment(&disk, &dir, id, &shard.schema).await?),
+                };
+                segments.push((id.clone(), segment));
+            }
+            rebuild = Some((file, manifest, segments));
         }
 
-        let mut pending: Vec<&String> = {
+        let covered: HashSet<String> = match &rebuild {
+            Some((_, manifest, _)) => manifest.covered.iter().cloned().collect(),
+            None => read(&shard.state).covered.clone(),
+        };
+        let pending: Vec<String> = {
             let state = read(&shard.state);
-            logs.iter()
-                .filter(|file| !state.applied.contains(*file))
+            listed
+                .into_iter()
+                .filter(|file| !covered.contains(file) && !state.logs.contains_key(file))
                 .collect()
         };
-        pending.sort();
+        let mut read_logs = Vec::with_capacity(pending.len());
         for file in pending {
             let Some(version) = file
                 .strip_suffix(".json")
@@ -202,25 +299,52 @@ impl Lexicon {
             else {
                 continue;
             };
-            // A compaction may have removed the file since the listing, into a newer snapshot...
+            // A compaction may have removed the file since the listing, into a newer segment...
             let Some(bytes) = get(&disk, &format!("{dir}/log/{file}")).await? else {
                 continue;
             };
             let change: Change = serde_json::from_slice(&bytes)?;
-            let mut state = write(&shard.state);
-            state.collection.apply(version, &change);
-            state.applied.insert(file.clone());
+            read_logs.push((file, version, Arc::new(change)));
         }
 
         let mut state = write(&shard.state);
-        state.applied.retain(|file| logs.contains(file));
+        let state = &mut *state;
+        for (file, version, change) in read_logs {
+            if rebuild.is_none() {
+                state.collection.apply(version, &change);
+            }
+            state.logs.insert(file, (version, change));
+        }
+        // A log file that the manifest covers is in its segments...
+        state.logs.retain(|file, _| !covered.contains(file));
+        if let Some((file, manifest, segments)) = rebuild {
+            let mut collection = Collection::new(
+                shard.schema.clone(),
+                segments
+                    .iter()
+                    .map(|(_, segment)| Arc::clone(segment))
+                    .collect(),
+                manifest.flushed,
+            );
+            let mut changes: Vec<&(Ulid, Arc<Change>)> = state.logs.values().collect();
+            changes.sort_by_key(|(version, _)| *version);
+            for (version, change) in changes {
+                collection.apply(*version, change);
+            }
+            state.collection = collection;
+            state.manifest = Some(file);
+            state.covered = covered;
+            state.built.retain(|id, _| !manifest.segments.contains(id));
+            state.segments = segments;
+        }
         state.loaded = true;
 
-        Ok(logs.len())
+        Ok(state.logs.len())
     }
 
-    /// Replace the index's log files with a snapshot of every document, while holding a cache
-    /// lock so that two processes don't compact the same index at once.
+    /// Write the log files no manifest covers as a new segment, or merge every segment into one
+    /// once there are [`MERGE_AT`], then write a manifest that lists them. It holds a cache lock
+    /// so that two processes don't compact the same index at once.
     async fn compact(&self, name: &str, shard: &Shard) -> laravel::Result<()> {
         let dir = self.dir(name);
         laravel::cache::lock(&format!("lexicon:compact:{dir}"), 5.minutes())?
@@ -229,35 +353,120 @@ impl Lexicon {
                 if self.load(name, shard).await? < self.config.compact_after {
                     return Ok(());
                 }
-                let forget_before = Ulid::from_datetime(SystemTime::now() - KEEP_DELETIONS_FOR);
-                let (snapshot, compacted) = {
+                let disk = self.disk()?;
+                let (base, previous, segments) = {
                     let state = read(&shard.state);
                     (
-                        state.collection.snapshot(forget_before),
-                        state.applied.iter().cloned().collect::<Vec<_>>(),
+                        state.manifest.clone(),
+                        state.covered.iter().cloned().collect::<Vec<_>>(),
+                        state
+                            .segments
+                            .iter()
+                            .map(|(id, _)| id.clone())
+                            .collect::<Vec<_>>(),
                     )
                 };
+                let merge = segments.len() + 1 >= MERGE_AT;
+                let mut docs = Vec::new();
+                if merge {
+                    for id in &segments {
+                        let bytes = get(&disk, &format!("{dir}/segments/{id}.docs"))
+                            .await?
+                            .ok_or_else(|| missing(&dir, id))?;
+                        docs.push(
+                            laravel::task::spawn_blocking(move || segment::decode_docs(&bytes))
+                                .await??,
+                        );
+                    }
+                }
+
+                let forget_before = Ulid::from_datetime(SystemTime::now() - KEEP_DELETIONS_FOR);
+                let (entries, covered, flushed) = {
+                    let state = read(&shard.state);
+                    // A refresh between the reads above changed the segments...
+                    if state.manifest != base {
+                        return Ok(());
+                    }
+                    let entries = if merge {
+                        state.collection.merged(&docs, forget_before)?
+                    } else {
+                        state.collection.memtable()
+                    };
+                    (
+                        entries,
+                        state.logs.keys().cloned().collect::<Vec<_>>(),
+                        state.collection.flushed(),
+                    )
+                };
+
+                let mut listed = if merge { Vec::new() } else { segments };
+                if !entries.is_empty() {
+                    let id = self.version().to_string();
+                    let schema = shard.schema.clone();
+                    let (segment, idx, docs) = laravel::task::spawn_blocking(move || {
+                        let segment = Segment::build(&entries, &schema);
+                        let idx = segment.encode()?;
+                        let docs = segment::encode_docs(&entries)?;
+                        Ok::<_, laravel::Error>((segment, idx, docs))
+                    })
+                    .await??;
+                    disk.put(&format!("{dir}/segments/{id}.docs"), docs).await?;
+                    disk.put(&format!("{dir}/segments/{id}.idx"), idx).await?;
+                    write(&shard.state)
+                        .built
+                        .insert(id.clone(), Arc::new(segment));
+                    listed.push(id);
+                }
+
+                // Another compactor wrote a manifest since this one loaded: its manifest wins, and
+                // the logs stay for the next compaction...
+                if newest_manifest(&disk, &dir).await? != base {
+                    return Ok(());
+                }
+                let manifest = Manifest {
+                    format: MANIFEST_FORMAT,
+                    flushed,
+                    segments: listed,
+                    covered,
+                };
                 let file = format!("{}.json", self.version());
-                let disk = self.disk()?;
                 disk.put(
-                    &format!("{dir}/snapshots/{file}"),
-                    serde_json::to_vec(&snapshot)?,
+                    &format!("{dir}/manifest/{file}"),
+                    serde_json::to_vec(&manifest)?,
                 )
                 .await?;
-                write(&shard.state).snapshot = Some(file.clone());
 
-                let older: Vec<String> = disk
-                    .files(&format!("{dir}/snapshots"))
-                    .try_filter(|path| std::future::ready(file_name(path) != file))
-                    .try_collect()
-                    .await?;
-                for path in older {
-                    disk.delete(&path).await?;
-                }
-                for log in compacted {
+                // The base manifest's segments, or a merge of them, hold the logs it covered...
+                for log in previous {
                     disk.delete(&format!("{dir}/log/{log}")).await?;
                 }
+                let expired = |path: &str| {
+                    let stem = file_name(path);
+                    let stem = stem.split('.').next().unwrap_or_default();
+                    Ulid::from_string(stem).is_ok_and(|id| {
+                        SystemTime::now()
+                            .duration_since(id.datetime())
+                            .is_ok_and(|age| age > GRACE)
+                    })
+                };
+                let manifests: Vec<String> =
+                    disk.files(&format!("{dir}/manifest")).try_collect().await?;
+                for path in manifests {
+                    if file_name(&path) != file && expired(&path) {
+                        disk.delete(&path).await?;
+                    }
+                }
+                let files: Vec<String> =
+                    disk.files(&format!("{dir}/segments")).try_collect().await?;
+                for path in files {
+                    let name = file_name(&path);
+                    let id = name.split('.').next().unwrap_or_default();
+                    if !manifest.segments.iter().any(|listed| listed == id) && expired(&path) {
+                        disk.delete(&path).await?;
+                    }
+                }
 
+                self.load(name, shard).await?;
                 Ok(())
             })
             .await?;
@@ -280,9 +489,7 @@ impl Engine for LexiconEngine {
             .map(|document| (document.key.clone(), document.fields.clone()))
             .collect();
 
-        self.0
-            .write(&index.name, Change::Upsert { documents })
-            .await
+        self.0.write(index, Change::Upsert { documents }).await
     }
 
     async fn delete(&self, index: &Index, keys: &[Json]) -> laravel::Result<()> {
@@ -292,7 +499,7 @@ impl Engine for LexiconEngine {
 
         self.0
             .write(
-                &index.name,
+                index,
                 Change::Delete {
                     keys: keys.to_vec(),
                 },
@@ -301,32 +508,32 @@ impl Engine for LexiconEngine {
     }
 
     async fn search(&self, index: &Index, search: &Search) -> laravel::Result<Hits> {
-        let fields = collection::text_fields(index, search)?;
-        let shard = self.0.shard(&index.name).await?;
+        let weights = collection::weights(index, search)?;
+        let shard = self.0.shard(index).await?;
 
-        // Most searches share the lock; the first search after the text marks change builds the
-        // inverted index under the exclusive one...
+        // Most searches share the lock; the first search after new words reach the memtable
+        // puts them in order under the exclusive one...
         {
             let state = read(&shard.state);
-            if state.collection.ready(search, &fields) {
-                let (keys, total, raw) = state.collection.search(index, search);
+            if state.collection.ready(search) {
+                let (keys, total, raw) = state.collection.search(index, search, &weights);
                 return Ok(Hits::new(keys, total).raw(raw));
             }
         }
         let mut state = write(&shard.state);
-        state.collection.prepare(&fields);
-        let (keys, total, raw) = state.collection.search(index, search);
+        state.collection.prepare();
+        let (keys, total, raw) = state.collection.search(index, search, &weights);
 
         Ok(Hits::new(keys, total).raw(raw))
     }
 
     async fn flush(&self, index: &Index) -> laravel::Result<()> {
-        self.0.write(&index.name, Change::Flush).await
+        self.0.write(index, Change::Flush).await
     }
 
     async fn sync_index(&self, index: &Index) -> laravel::Result<()> {
-        // An index needs no settings: each search reads the model's marks...
-        self.0.shard(&index.name).await?;
+        // An index needs no settings: it reads the model's marks...
+        self.0.shard(index).await?;
 
         Ok(())
     }
@@ -342,6 +549,53 @@ impl Engine for LexiconEngine {
 
         Ok(true)
     }
+}
+
+/// The name of the index's newest manifest file, if it has one.
+async fn newest_manifest(disk: &Disk, dir: &str) -> laravel::Result<Option<String>> {
+    let files: Vec<String> = disk
+        .files(&format!("{dir}/manifest"))
+        .map_ok(|path| file_name(&path))
+        .try_collect()
+        .await?;
+
+    Ok(files
+        .into_iter()
+        .filter(|file| file.ends_with(".json"))
+        .max())
+}
+
+/// Read the segment `id`, building it again from its documents when it was built for other
+/// marks or another tokenizer.
+async fn fetch_segment(
+    disk: &Disk,
+    dir: &str,
+    id: &str,
+    schema: &Schema,
+) -> laravel::Result<Segment> {
+    let bytes = get(disk, &format!("{dir}/segments/{id}.idx"))
+        .await?
+        .ok_or_else(|| missing(dir, id))?;
+    let segment = laravel::task::spawn_blocking(move || Segment::decode(&bytes)).await??;
+    if segment.fits(schema) {
+        return Ok(segment);
+    }
+
+    let bytes = get(disk, &format!("{dir}/segments/{id}.docs"))
+        .await?
+        .ok_or_else(|| missing(dir, id))?;
+    let schema = schema.clone();
+    laravel::task::spawn_blocking(move || {
+        let entries: Vec<Entry> = segment::decode_docs(&bytes)?;
+        Ok::<_, laravel::Error>(Segment::build(&entries, &schema))
+    })
+    .await?
+}
+
+fn missing(dir: &str, id: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the Lexicon segment `{dir}/segments/{id}` is missing; the next refresh reads the newest manifest"
+    ))
 }
 
 /// The file's contents, or `None` when it's missing.

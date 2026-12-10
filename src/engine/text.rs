@@ -10,6 +10,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use serde_json::{Map, Value as Json};
 
+use super::codec::{Reader, Writer, corrupt};
+
 /// BM25's term-frequency saturation.
 const K1: f32 = 1.2;
 /// BM25's length normalization.
@@ -55,13 +57,6 @@ impl Hasher for FxHasher {
 
 type Words = HashMap<Box<str>, u32, BuildHasherDefault<FxHasher>>;
 
-/// A field that a search matches as text, with how much a match in it counts.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TextField {
-    pub name: String,
-    pub weight: f32,
-}
-
 /// One word's occurrences in one field of one document.
 #[derive(Clone, Copy)]
 struct Posting {
@@ -70,9 +65,16 @@ struct Posting {
     count: u16,
 }
 
+/// The version of how [`words`] splits text, which a segment records, so a segment split another
+/// way is built again.
+pub(crate) const TOKENIZER: u16 = 1;
+
 /// The words of every document's text fields, built for one set of fields.
+///
+/// A field's weight isn't part of the index: a search passes the weights, so changing one needs
+/// no rebuild.
 pub(crate) struct TextIndex {
-    fields: Vec<TextField>,
+    fields: Vec<String>,
     /// Each word's ID.
     ids: Words,
     /// Each word by ID.
@@ -85,7 +87,8 @@ pub(crate) struct TextIndex {
     postings: Vec<Vec<Posting>>,
     /// How many documents hold each word, by ID.
     frequencies: Vec<u32>,
-    /// The word IDs each slot holds, to remove the slot's postings.
+    /// The word IDs each slot holds, to remove the slot's postings. Empty for a decoded segment,
+    /// which never removes a document.
     slot_words: Vec<Vec<u32>>,
     /// The number of words in each slot's fields: `lengths[slot * fields + field]`.
     lengths: Vec<u32>,
@@ -96,7 +99,7 @@ pub(crate) struct TextIndex {
 }
 
 impl TextIndex {
-    pub(crate) fn new(fields: Vec<TextField>) -> Self {
+    pub(crate) fn new(fields: Vec<String>) -> Self {
         let total_lengths = vec![0; fields.len()];
         Self {
             fields,
@@ -112,11 +115,6 @@ impl TextIndex {
             documents: 0,
             scratch: Vec::new(),
         }
-    }
-
-    /// The fields this index was built for.
-    pub(crate) fn fields(&self) -> &[TextField] {
-        &self.fields
     }
 
     /// Whether every word is in the prefix order, so searches can run without changing it.
@@ -173,7 +171,7 @@ impl TextIndex {
         let mut occurrences = std::mem::take(&mut self.scratch);
         occurrences.clear();
         for position in 0..width {
-            let Some(Json::String(text)) = values.get(&self.fields[position].name) else {
+            let Some(Json::String(text)) = values.get(&self.fields[position]) else {
                 continue;
             };
             let field = u16::try_from(position).unwrap_or(u16::MAX);
@@ -242,55 +240,40 @@ impl TextIndex {
         self.documents -= 1;
     }
 
-    /// The slots that hold every word of `terms`, the last word as a prefix of one of theirs,
-    /// with their BM25 scores, in slot order. Terms without a word match nothing.
-    pub(crate) fn search(&self, terms: &str) -> Vec<(u32, f32)> {
-        let query: Vec<Cow<'_, str>> = words(terms).collect();
-        let Some((last, exact)) = query.split_last() else {
-            return Vec::new();
-        };
-
-        let mut lists = Vec::with_capacity(query.len());
-        for word in exact {
-            let Some(id) = self.ids.get(word.as_ref()) else {
-                return Vec::new();
-            };
-            lists.push(self.scores(*id).collect::<Vec<_>>());
-        }
-        lists.push(self.prefix(last));
-
-        lists.sort_by_key(Vec::len);
-        let mut lists = lists.into_iter();
-        let mut found = lists.next().unwrap_or_default();
-        for other in lists {
-            found = intersect(found, &other);
-            if found.is_empty() {
-                break;
-            }
-        }
-
-        found
+    /// How many slots the index numbers, holding a document or not.
+    fn slots(&self) -> usize {
+        self.lengths.len() / self.fields.len().max(1)
     }
 
-    /// The slots with a word that starts with `prefix`, each scored by its best such word.
-    fn prefix(&self, prefix: &str) -> Vec<(u32, f32)> {
+    /// How many documents hold `word`.
+    fn frequency(&self, word: &str) -> u32 {
+        self.ids
+            .get(word)
+            .map_or(0, |id| self.frequencies[*id as usize])
+    }
+
+    /// The IDs and names of the words that start with `prefix` and that a document holds.
+    fn prefixed<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (u32, &'a str)> + 'a {
         let start = self
             .sorted
             .partition_point(|id| *self.names[*id as usize] < *prefix);
-        let ids: Vec<u32> = self.sorted[start..]
+        self.sorted[start..]
             .iter()
-            .take_while(|id| self.names[**id as usize].starts_with(prefix))
-            .copied()
-            .filter(|id| !self.postings[*id as usize].is_empty())
-            .collect();
-        match ids.as_slice() {
+            .map(|id| (*id, &*self.names[*id as usize]))
+            .take_while(move |(_, name)| name.starts_with(prefix))
+            .filter(|(id, _)| self.frequencies[*id as usize] > 0)
+    }
+
+    /// The slots with one of the words, each scored by its best one.
+    fn best(&self, words: &[(u32, f32)], stats: &Stats<'_>) -> Vec<(u32, f32)> {
+        match words {
             [] => Vec::new(),
-            [id] => self.scores(*id).collect(),
+            [(id, idf)] => self.scores(*id, *idf, stats).collect(),
             _ => {
                 // Scores are positive, so 0 marks a slot without a match...
-                let mut best = vec![0.0_f32; self.slot_words.len()];
-                for id in ids {
-                    for (slot, score) in self.scores(id) {
+                let mut best = vec![0.0_f32; self.slots()];
+                for (id, idf) in words {
+                    for (slot, score) in self.scores(*id, *idf, stats) {
                         let current = &mut best[slot as usize];
                         *current = current.max(score);
                     }
@@ -306,16 +289,13 @@ impl TextIndex {
 
     /// The BM25 score of the word `id` in each slot that holds it, across its weighted fields,
     /// in slot order.
-    fn scores(&self, id: u32) -> impl Iterator<Item = (u32, f32)> + '_ {
-        let documents = self.documents as f32;
-        let frequency = self.frequencies[id as usize] as f32;
-        let idf = (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln();
+    fn scores<'a>(
+        &'a self,
+        id: u32,
+        idf: f32,
+        stats: &'a Stats<'_>,
+    ) -> impl Iterator<Item = (u32, f32)> + 'a {
         let width = self.fields.len();
-        let averages: Vec<f32> = self
-            .total_lengths
-            .iter()
-            .map(|total| (*total as f32 / documents).max(1.0))
-            .collect();
         let postings = &self.postings[id as usize];
 
         let mut position = 0;
@@ -329,14 +309,193 @@ impl TextIndex {
                 let field = posting.field as usize;
                 let count = f32::from(posting.count);
                 let length = self.lengths[slot as usize * width + field] as f32;
-                let saturated =
-                    count * (K1 + 1.0) / (count + K1 * (1.0 - B + B * length / averages[field]));
-                score += self.fields[field].weight * idf * saturated;
+                let saturated = count * (K1 + 1.0)
+                    / (count + K1 * (1.0 - B + B * length / stats.averages[field]));
+                score += stats.weights[field] * idf * saturated;
                 position += 1;
             }
             Some((slot, score))
         })
     }
+
+    /// Write the index, which must be sorted, as a segment stores it.
+    pub(crate) fn encode(&self, out: &mut Writer) {
+        debug_assert!(self.is_sorted());
+        let held: Vec<u32> = self
+            .sorted
+            .iter()
+            .copied()
+            .filter(|id| self.frequencies[*id as usize] > 0)
+            .collect();
+        out.varint(u64::from(self.documents));
+        out.varint(held.len() as u64);
+        for id in held {
+            out.bytes(self.names[id as usize].as_bytes());
+            let postings = &self.postings[id as usize];
+            out.varint(postings.len() as u64);
+            let mut previous = 0;
+            for posting in postings {
+                out.varint(u64::from(posting.slot - previous));
+                out.varint(u64::from(posting.field));
+                out.varint(u64::from(posting.count));
+                previous = posting.slot;
+            }
+        }
+        out.varint(self.lengths.len() as u64);
+        for length in &self.lengths {
+            out.varint(u64::from(*length));
+        }
+    }
+
+    /// Read an index that [`encode`](Self::encode) wrote for `fields`.
+    pub(crate) fn decode(fields: Vec<String>, input: &mut Reader<'_>) -> laravel::Result<Self> {
+        let width = fields.len();
+        let mut index = Self::new(fields);
+        index.documents = input.u32()?;
+        let words = input.count()?;
+        index.names.reserve(words);
+        index.ids.reserve(words);
+        index.postings.reserve(words);
+        index.frequencies.reserve(words);
+        let mut previous_name: Option<&str> = None;
+        for id in 0..words {
+            let name = input.str()?;
+            // Words are stored in order, which prefix searches rely on...
+            if previous_name.is_some_and(|previous| previous >= name) {
+                return Err(corrupt());
+            }
+            previous_name = Some(name);
+            let count = input.count()?;
+            let mut postings = Vec::with_capacity(count);
+            let mut slot = 0_u32;
+            let mut frequency = 0;
+            for position in 0..count {
+                let delta = input.u32()?;
+                if position == 0 || delta > 0 {
+                    frequency += 1;
+                }
+                slot = slot.checked_add(delta).ok_or_else(corrupt)?;
+                let field = u16::try_from(input.varint()?).map_err(|_| corrupt())?;
+                if usize::from(field) >= width {
+                    return Err(corrupt());
+                }
+                let count = u16::try_from(input.varint()?).unwrap_or(u16::MAX);
+                postings.push(Posting { slot, field, count });
+            }
+            let id = u32::try_from(id).map_err(|_| corrupt())?;
+            let name: Box<str> = name.into();
+            index.ids.insert(name.clone(), id);
+            index.names.push(name);
+            index.postings.push(postings);
+            index.frequencies.push(frequency);
+            index.sorted.push(id);
+        }
+        let lengths = input.count()?;
+        if (width == 0 && lengths != 0) || (width != 0 && lengths % width != 0) {
+            return Err(corrupt());
+        }
+        index.lengths.reserve(lengths);
+        for position in 0..lengths {
+            let length = input.u32()?;
+            index.total_lengths[position % width] += u64::from(length);
+            index.lengths.push(length);
+        }
+        let slots = lengths.checked_div(width).unwrap_or(0);
+        if index.postings.iter().any(|postings| {
+            postings
+                .last()
+                .is_some_and(|last| last.slot as usize >= slots)
+        }) {
+            return Err(corrupt());
+        }
+
+        Ok(index)
+    }
+}
+
+/// What a search's scores share across every index it reads: the average length of each field
+/// and each field's weight.
+struct Stats<'a> {
+    averages: Vec<f32>,
+    weights: &'a [f32],
+}
+
+/// The slots of each index that hold every word of `terms`, the last word as a prefix of one of
+/// theirs, with their BM25 scores, in slot order. Terms without a word match nothing.
+///
+/// The indexes are built for the same fields, in the order of `weights`. Their documents count
+/// together, so a document scores the same whichever index holds it.
+pub(crate) fn search(indexes: &[&TextIndex], terms: &str, weights: &[f32]) -> Vec<Vec<(u32, f32)>> {
+    let nothing = || vec![Vec::new(); indexes.len()];
+    let query: Vec<Cow<'_, str>> = words(terms).collect();
+    let Some((last, exact)) = query.split_last() else {
+        return nothing();
+    };
+    let documents: u32 = indexes.iter().map(|index| index.documents).sum();
+    if documents == 0 {
+        return nothing();
+    }
+    let documents = documents as f32;
+    let idf = |frequency: u32| {
+        let frequency = frequency as f32;
+        (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln()
+    };
+    let stats = Stats {
+        averages: (0..weights.len())
+            .map(|field| {
+                let total: u64 = indexes.iter().map(|index| index.total_lengths[field]).sum();
+                (total as f32 / documents).max(1.0)
+            })
+            .collect(),
+        weights,
+    };
+
+    let mut exact_idfs = Vec::with_capacity(exact.len());
+    for word in exact {
+        let frequency: u32 = indexes.iter().map(|index| index.frequency(word)).sum();
+        if frequency == 0 {
+            return nothing();
+        }
+        exact_idfs.push(idf(frequency));
+    }
+    let mut prefixed: HashMap<&str, u32> = HashMap::new();
+    for index in indexes {
+        for (id, name) in index.prefixed(last) {
+            *prefixed.entry(name).or_default() += index.frequencies[id as usize];
+        }
+    }
+    if prefixed.is_empty() {
+        return nothing();
+    }
+
+    indexes
+        .iter()
+        .map(|index| {
+            let mut lists = Vec::with_capacity(query.len());
+            for (word, idf) in exact.iter().zip(&exact_idfs) {
+                let Some(id) = index.ids.get(word.as_ref()) else {
+                    return Vec::new();
+                };
+                lists.push(index.scores(*id, *idf, &stats).collect::<Vec<_>>());
+            }
+            let words: Vec<(u32, f32)> = index
+                .prefixed(last)
+                .map(|(id, name)| (id, idf(prefixed[name])))
+                .collect();
+            lists.push(index.best(&words, &stats));
+
+            lists.sort_by_key(Vec::len);
+            let mut lists = lists.into_iter();
+            let mut found = lists.next().unwrap_or_default();
+            for other in lists {
+                found = intersect(found, &other);
+                if found.is_empty() {
+                    break;
+                }
+            }
+            found
+        })
+        .collect()
 }
 
 /// The slots of `left` that `right` holds too, with both scores added. Both are in slot order.

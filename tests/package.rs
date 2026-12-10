@@ -26,6 +26,21 @@ pub struct Post {
 
 impl Searchable for Post {}
 
+/// `Post` as an older deploy marked it: only the title, as text. A deploy of `Post` with
+/// `SEARCH_PREFIX=old_` reads the same index.
+#[model(table = "posts", searchable(index = "old_posts"))]
+pub struct OldPost {
+    pub id: i64,
+    #[search]
+    pub title: String,
+    pub body: String,
+    pub category: String,
+    pub views: i64,
+    pub published: bool,
+}
+
+impl Searchable for OldPost {}
+
 /// A directory for one test's indexes, removed when the test ends.
 struct Storage(PathBuf);
 
@@ -300,8 +315,27 @@ async fn another_process_loads_the_index_from_storage() -> laravel::Result<()> {
     Ok(())
 }
 
+/// The keys that `terms` finds in a process that loads the index from `storage` now.
+async fn fresh_search(storage: &Storage, terms: &str) -> laravel::Result<Vec<i64>> {
+    let app = configure(storage).create();
+    let mut keys = app.scope(async || Post::search(terms).keys().await).await?;
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+/// The newest manifest of the `posts` index.
+fn manifest(storage: &Storage) -> serde_json::Value {
+    let newest = storage
+        .files("lexicon/posts/manifest")
+        .into_iter()
+        .max()
+        .expect("the index has a manifest");
+    let bytes = std::fs::read(storage.0.join("lexicon/posts/manifest").join(newest)).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 #[laravel::test]
-async fn compaction_replaces_the_log_with_a_snapshot() -> laravel::Result<()> {
+async fn compaction_writes_segments_that_another_process_loads() -> laravel::Result<()> {
     let storage = Storage::new();
     let app = configure(&storage)
         .with_env("LEXICON_COMPACT_AFTER", "3")
@@ -317,20 +351,154 @@ async fn compaction_replaces_the_log_with_a_snapshot() -> laravel::Result<()> {
     assert_eq!(storage.files("lexicon/posts/log").len(), 3);
 
     app.tick("lexicon-refresh").await?;
-    assert!(storage.files("lexicon/posts/log").is_empty());
-    assert_eq!(storage.files("lexicon/posts/snapshots").len(), 1);
+    assert_eq!(manifest(&storage)["segments"].as_array().unwrap().len(), 1);
+    assert_eq!(storage.files("lexicon/posts/segments").len(), 2);
+    assert_eq!(fresh_search(&storage, "risotto").await?, [kept.id]);
+    assert!(fresh_search(&storage, "paella").await?.is_empty());
 
-    let fresh = configure(&storage).create();
-    let (risotto, paella) = fresh
+    // The next compaction deletes the logs that the first segment holds...
+    let more = app
         .scope(async || {
-            Ok::<_, laravel::Error>((
-                Post::search("risotto").keys().await?,
-                Post::search("paella").keys().await?,
-            ))
+            let mut ids = Vec::new();
+            for title in ["Orzo", "Farro", "Barley"] {
+                ids.push(post(title, "Grains.", "grain", 1).await?.id);
+            }
+            Ok::<_, laravel::Error>(ids)
         })
         .await?;
-    assert_eq!(risotto, [kept.id]);
-    assert!(paella.is_empty());
+    app.tick("lexicon-refresh").await?;
+    assert_eq!(storage.files("lexicon/posts/log").len(), 3);
+    assert_eq!(manifest(&storage)["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(fresh_search(&storage, "grains").await?, more);
+    assert_eq!(fresh_search(&storage, "risotto").await?, [kept.id]);
+
+    // A flush after compaction removes what the segments hold...
+    app.command("search:flush Post").await.assert_successful();
+    assert!(fresh_search(&storage, "grains").await?.is_empty());
+    assert!(fresh_search(&storage, "risotto").await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn compaction_merges_segments_once_there_are_ten() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "1")
+        .create();
+    let mut ids = Vec::new();
+    let mut first = None;
+    for round in 0..12 {
+        let created = app
+            .scope(async || post(&format!("Stew {round}"), "Slow.", "pot", round).await)
+            .await?;
+        ids.push(created.id);
+        first.get_or_insert(created);
+        app.tick("lexicon-refresh").await?;
+    }
+    // Ten segments merge into one at the tenth compaction, and two more follow...
+    assert_eq!(manifest(&storage)["segments"].as_array().unwrap().len(), 3);
+    assert_eq!(fresh_search(&storage, "stew").await?, ids);
+
+    // A merged segment keeps a newer write over an older one...
+    let first = first.unwrap();
+    app.scope(async || {
+        let mut first = first;
+        update!(first { title: "Braise" }).await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.tick("lexicon-refresh").await?;
+    assert_eq!(fresh_search(&storage, "stew").await?, ids[1..]);
+    assert_eq!(fresh_search(&storage, "braise").await?, ids[..1]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_deploy_with_new_marks_reads_segments_written_under_old_ones() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let old = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "1")
+        .create();
+    let carbonara = old
+        .scope(async || {
+            create!(OldPost {
+                id: 1000,
+                title: "Carbonara",
+                body: "Guanciale.",
+                category: "pasta",
+                views: 1,
+                published: true,
+            })
+            .await
+        })
+        .await?;
+    old.tick("lexicon-refresh").await?;
+    assert_eq!(storage.files("lexicon/old_posts/segments").len(), 2);
+
+    // The new deploy marks more fields, so it builds the segment again from its documents...
+    let new = configure(&storage)
+        .with_env("SEARCH_PREFIX", "old_")
+        .create();
+    new.scope(async || {
+        assert_eq!(Post::search("carbonara").keys().await?, [carbonara.id]);
+        // The old deploy never stored the body, until `search:import` writes it...
+        assert!(Post::search("guanciale").keys().await?.is_empty());
+
+        let ramen = post("Ramen", "Tonkotsu broth.", "soup", 9).await?;
+        assert_eq!(Post::search("tonkotsu").keys().await?, [ramen.id]);
+        assert_eq!(
+            Post::search("").order_by(Post::views.desc()).keys().await?,
+            [ramen.id, carbonara.id]
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn compactors_without_a_shared_lock_lose_no_writes() -> laravel::Result<()> {
+    let storage = Storage::new();
+    // Each application has its own memory cache, so their compaction locks don't meet...
+    let first = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "2")
+        .create();
+    let second = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "2")
+        .create();
+    let mut ids = Vec::new();
+    for round in 0..3 {
+        for app in [&first, &second] {
+            for number in 0..2 {
+                // Each application has its own database, so their keys come from one counter...
+                let id = 1000 + ids.len() as i64;
+                let title = format!("Soup {round} {number}");
+                app.scope(async || {
+                    create!(Post {
+                        id,
+                        title: title.as_str(),
+                        body: "",
+                        category: "soup",
+                        views: 1,
+                        published: true,
+                    })
+                    .await
+                })
+                .await?;
+                ids.push(id);
+            }
+        }
+        let (left, right) = tokio::join!(
+            first.tick("lexicon-refresh"),
+            second.tick("lexicon-refresh")
+        );
+        left?;
+        right?;
+    }
+    ids.sort_unstable();
+
+    assert_eq!(fresh_search(&storage, "soup").await?, ids);
 
     Ok(())
 }

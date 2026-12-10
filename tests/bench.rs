@@ -54,7 +54,8 @@ const WORDS: [&str; 20] = [
     "steel",
 ];
 
-fn write_snapshot(root: &std::path::Path) {
+/// Write 100,000 generated documents as one log file, as one `search:import` batch would.
+fn write_log(root: &std::path::Path) {
     let mut seed: u64 = 7;
     let mut next = || {
         seed = seed
@@ -68,30 +69,41 @@ fn write_snapshot(root: &std::path::Path) {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let version = ulid::Ulid::new().to_string();
-    let entries: Vec<_> = (1..=DOCUMENTS)
+    let documents: Vec<_> = (1..=DOCUMENTS)
         .map(|id| {
             let category = ["pasta", "soup", "bread", "coffee"][id as usize % 4];
-            json!({
-                "version": version,
-                "key": id,
-                "fields": {
-                    "title": text(6),
-                    "body": text(60),
-                    "category": category,
-                    "views": (id * 7919) % 10_000,
-                    "published": id % 3 != 0,
-                },
-            })
+            json!([id, {
+                "title": text(6),
+                "body": text(60),
+                "category": category,
+                "views": (id * 7919) % 10_000,
+                "published": id % 3 != 0,
+            }])
         })
         .collect();
-    let dir = root.join("lexicon/posts/snapshots");
+    let dir = root.join("lexicon/posts/log");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        dir.join(format!("{version}.json")),
-        serde_json::to_vec(&json!({ "entries": entries })).unwrap(),
+        dir.join(format!("{}.json", ulid::Ulid::new())),
+        serde_json::to_vec(&json!({ "op": "upsert", "documents": documents })).unwrap(),
     )
     .unwrap();
+}
+
+/// The size of the files in `dir` with `extension`, in MB.
+fn megabytes(dir: &std::path::Path, extension: &str) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|found| found == extension)
+        })
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum::<u64>()
+        / 1_000_000
 }
 
 fn create(root: PathBuf) -> Application {
@@ -102,6 +114,7 @@ fn create(root: PathBuf) -> Application {
             ("SEARCH_ENGINE", "lexicon"),
             ("CACHE_STORE", "memory"),
             ("LEXICON_DISK", "lexicon"),
+            ("LEXICON_COMPACT_AFTER", "1"),
         ])
         .with_config(move |config, _| {
             config
@@ -134,22 +147,36 @@ async fn time<T>(
 #[ignore = "benchmark"]
 async fn bench() -> laravel::Result<()> {
     let root = std::env::temp_dir().join(format!("lexicon-bench-{}", ulid::Ulid::new()));
+    write_log(&root);
+
+    // A process that only has the log tokenizes every document...
+    let writer = create(root.clone());
+    writer
+        .scope(async || {
+            time("cold: from the log", 1, async || {
+                Post::search("rust42").keys().await
+            })
+            .await
+        })
+        .await?;
     let start = Instant::now();
-    write_snapshot(&root);
-    let size = std::fs::read_dir(root.join("lexicon/posts/snapshots"))?
-        .next()
-        .unwrap()?
-        .metadata()?
-        .len();
+    writer.tick("lexicon-refresh").await?;
     eprintln!(
-        "snapshot: {} MB, written in {:?}",
-        size / 1_000_000,
+        "{:<40} {:>10.3?}",
+        "compaction into a segment",
         start.elapsed()
     );
+    let segments = root.join("lexicon/posts/segments");
+    eprintln!(
+        "segment: .idx {} MB, .docs {} MB",
+        megabytes(&segments, "idx"),
+        megabytes(&segments, "docs")
+    );
 
+    // ...and a process that starts later loads the segment...
     let app = create(root.clone());
     app.scope(async || {
-        time("cold: first search (load + build)", 1, async || {
+        time("cold: from the segment", 1, async || {
             Post::search("rust42").keys().await
         })
         .await?;
