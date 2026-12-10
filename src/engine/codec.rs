@@ -195,6 +195,11 @@ pub(crate) fn corrupt() -> laravel::Error {
 
 /// The CRC-32 (IEEE) checksum of `bytes`.
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+    crc32_extend(0, bytes)
+}
+
+/// The CRC-32 of some bytes whose checksum is `crc`, followed by `bytes`.
+pub(crate) fn crc32_extend(crc: u32, bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0_u32; 256];
         let mut index = 0;
@@ -215,7 +220,7 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
         table
     };
 
-    !bytes.iter().fold(!0_u32, |crc, byte| {
+    !bytes.iter().fold(!crc, |crc, byte| {
         TABLE[((crc ^ u32::from(*byte)) & 0xff) as usize] ^ (crc >> 8)
     })
 }

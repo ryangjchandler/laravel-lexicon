@@ -470,20 +470,20 @@ impl Lexicon {
                     if builder.is_empty() {
                         return Ok(None);
                     }
-                    let segment = builder.finish();
-                    let idx = segment.encode()?;
-                    Ok::<_, laravel::Error>(Some((segment, idx, docs.finish())))
+                    Ok::<_, laravel::Error>(Some((Arc::new(builder.finish()), docs.finish())))
                 })
                 .await??;
 
                 let mut listed = if merge { Vec::new() } else { segments };
-                if let Some((segment, idx, docs)) = built {
+                if let Some((segment, docs)) = built {
                     let id = self.version().to_string();
                     disk.put(&format!("{dir}/segments/{id}.docs"), docs).await?;
-                    disk.put(&format!("{dir}/segments/{id}.idx"), idx).await?;
-                    write(&shard.state)
-                        .built
-                        .insert(id.clone(), Arc::new(segment));
+                    // The merged segments' buffers are gone by now, so stream the `.idx` file
+                    // rather than encoding all of it beside the segment...
+                    let idx = Arc::clone(&segment).encode()?;
+                    disk.write_stream(&format!("{dir}/segments/{id}.idx"), idx)
+                        .await?;
+                    write(&shard.state).built.insert(id.clone(), segment);
                     listed.push(id);
                 }
 

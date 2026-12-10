@@ -191,15 +191,26 @@ impl Vectors {
         dot(codes, &query.codes) as f32 * self.scales[row] * query.scale
     }
 
-    /// About how many bytes [`encode`](Self::encode) writes.
+    /// How many bytes [`encode_head`](Self::encode_head) and [`encode_rows`](Self::encode_rows)
+    /// write for every row.
     pub(crate) fn encoded_len(&self) -> usize {
-        self.len() * (self.dimensions + 9) + 20
+        let varint = |value: u64| (64 - value.max(1).leading_zeros() as usize).div_ceil(7);
+        varint(self.dimensions as u64)
+            + varint(self.len() as u64)
+            + self
+                .slots
+                .iter()
+                .map(|slot| varint(u64::from(*slot)) + 4 + self.dimensions)
+                .sum::<usize>()
     }
 
-    pub(crate) fn encode(&self, out: &mut Writer) {
+    pub(crate) fn encode_head(&self, out: &mut Writer) {
         out.varint(self.dimensions as u64);
         out.varint(self.len() as u64);
-        for row in 0..self.len() {
+    }
+
+    pub(crate) fn encode_rows(&self, rows: std::ops::Range<usize>, out: &mut Writer) {
+        for row in rows {
             out.varint(u64::from(self.slots[row]));
             out.0.extend_from_slice(&self.scales[row].to_le_bytes());
             out.0.extend(

@@ -13,12 +13,16 @@
 //!   A process reads it only to build the segment again after the model's marks change, or to
 //!   merge segments, one block at a time.
 
+use std::sync::Arc;
+
 use laravel::search::Index;
+use laravel::storage::Bytes;
+use laravel::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use ulid::Ulid;
 
-use super::codec::{Reader, Writer, corrupt, crc32};
+use super::codec::{Reader, Writer, corrupt, crc32, crc32_extend};
 use super::collection::Entry;
 use super::column::Column;
 use super::text::{TOKENIZER, TextIndex};
@@ -166,26 +170,33 @@ impl Segment {
         self.tokenizer == TOKENIZER && self.schema == *schema
     }
 
-    /// The `.idx` file.
-    pub(crate) fn encode(&self) -> laravel::Result<Vec<u8>> {
+    /// The `.idx` file, as a stream of chunks, so a merge never holds the whole file beside the
+    /// segment it encodes: everything before the vectors comes first, then about a mebibyte of
+    /// vectors at a time, then the checksum.
+    pub(crate) fn encode(
+        self: Arc<Self>,
+    ) -> laravel::Result<impl Stream<Item = laravel::Result<Bytes>> + Send + 'static> {
         let mut out = Writer::default();
         out.0.extend_from_slice(MAGIC);
         out.0.extend_from_slice(&FORMAT.to_le_bytes());
         out.0.extend_from_slice(&self.tokenizer.to_le_bytes());
 
-        // Each section goes straight into the file, after a length of five varint bytes that's
-        // filled in once the section is written, so the largest, the vectors, is never copied...
+        // Each section's length is five varint bytes, so it can be filled in once the section is
+        // written...
+        let length = |out: &mut Writer, at: usize, mut length: usize| {
+            for byte in &mut out.0[at..at + 5] {
+                *byte = (length & 0x7f) as u8 | 0x80;
+                length >>= 7;
+            }
+            out.0[at + 4] &= 0x7f;
+        };
         let mut section = |tag: u8, write: &dyn Fn(&mut Writer)| {
             out.0.push(tag);
             let start = out.0.len();
             out.0.extend_from_slice(&[0; 5]);
             write(&mut out);
-            let mut length = (out.0.len() - start - 5) as u64;
-            for byte in &mut out.0[start..start + 5] {
-                *byte = (length & 0x7f) as u8 | 0x80;
-                length >>= 7;
-            }
-            out.0[start + 4] &= 0x7f;
+            let written = out.0.len() - start - 5;
+            length(&mut out, start, written);
         };
         let schema = serde_json::to_vec(&self.schema)?;
         section(SCHEMA, &|body| body.0.extend_from_slice(&schema));
@@ -209,18 +220,41 @@ impl Segment {
                 }
             }
         });
-        if self.schema.dimensions.is_some() {
-            section(VECTORS, &|body| {
-                // The vectors are most of a segment with embeddings, so make room for them at
-                // once rather than doubling the file's buffer as they're written...
-                body.0.reserve(self.vectors.encoded_len());
-                self.vectors.encode(body);
-            });
-        }
+        // ...except the vectors', which is counted up front, because their rows follow later.
+        let rows = if self.schema.dimensions.is_some() {
+            out.0.push(VECTORS);
+            let start = out.0.len();
+            out.0.extend_from_slice(&[0; 5]);
+            length(&mut out, start, self.vectors.encoded_len());
+            self.vectors.encode_head(&mut out);
+            self.vectors.len()
+        } else {
+            0
+        };
 
-        let checksum = crc32(&out.0);
-        out.0.extend_from_slice(&checksum.to_le_bytes());
-        Ok(out.0)
+        let mut checksum = crc32_extend(0, &out.0);
+        let head = Bytes::from(out.0);
+        let per_chunk = ((1 << 20) / (self.vectors.dimensions() + 9)).max(1);
+        let mut next = 0;
+        let mut finished = false;
+        let chunks = std::iter::from_fn(move || {
+            if next < rows {
+                let end = (next + per_chunk).min(rows);
+                let mut out = Writer::default();
+                self.vectors.encode_rows(next..end, &mut out);
+                checksum = crc32_extend(checksum, &out.0);
+                next = end;
+                Some(Bytes::from(out.0))
+            } else if !finished {
+                finished = true;
+                Some(Bytes::copy_from_slice(&checksum.to_le_bytes()))
+            } else {
+                None
+            }
+        });
+        Ok(laravel::stream::iter(
+            std::iter::once(head).chain(chunks).map(Ok),
+        ))
     }
 
     /// Read a `.idx` file.
