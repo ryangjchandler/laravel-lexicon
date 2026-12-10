@@ -44,8 +44,9 @@ pub(crate) struct Entry {
     pub key: Json,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Map<String, Json>>,
-    /// The document's embedding, for a model with embeddings whose text isn't blank.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The document's embedding, for a model with embeddings whose text isn't blank. A `.docs`
+    /// file leaves it out, because its segment's vectors hold it.
+    #[serde(skip)]
     pub embedding: Option<Embedding>,
 }
 

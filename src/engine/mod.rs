@@ -13,7 +13,9 @@
 //! memory, and applies its own writes to memory as it stores them. It reads other processes'
 //! writes, such as a queue worker's, every `LEXICON_REFRESH_EVERY`. Once enough log files collect,
 //! or they reach [`COMPACT_BYTES`], compaction writes them as a new segment, and merges the
-//! segments once there are many.
+//! segments once there are many. A refresh compacts, and so does a write that makes compaction
+//! due, in the background, so a long import compacts as it goes even in a console command,
+//! which runs no refreshes.
 
 mod codec;
 mod collection;
@@ -23,6 +25,7 @@ mod text;
 mod vector;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -94,6 +97,11 @@ struct Shard {
     state: RwLock<State>,
     /// Held while reading the disk, so one refresh of an index runs at a time.
     refreshing: tokio::sync::Mutex<()>,
+    /// Held while compacting, so a refresh waits for a background compaction rather than
+    /// running beside it.
+    compacting: tokio::sync::Mutex<()>,
+    /// Whether a write has scheduled a background compaction that hasn't finished.
+    scheduled: AtomicBool,
 }
 
 struct State {
@@ -113,6 +121,13 @@ struct State {
 }
 
 impl State {
+    /// Whether the log files no manifest covers are due for compaction: `compact_after` of them,
+    /// or [`COMPACT_BYTES`].
+    fn due(&self, compact_after: usize) -> bool {
+        let bytes: usize = self.logs.values().map(|(_, size)| size).sum();
+        self.logs.len() >= compact_after || bytes >= COMPACT_BYTES
+    }
+
     fn new(schema: &Schema) -> Self {
         Self {
             collection: Collection::new(schema.clone(), Vec::new(), None),
@@ -198,6 +213,8 @@ impl Lexicon {
                         state: RwLock::new(State::new(&schema)),
                         schema,
                         refreshing: tokio::sync::Mutex::new(()),
+                        compacting: tokio::sync::Mutex::new(()),
+                        scheduled: AtomicBool::new(false),
                     })
                 }),
         );
@@ -208,8 +225,9 @@ impl Lexicon {
         Ok(shard)
     }
 
-    /// Store `change` to the index, then apply it in memory.
-    async fn write(&self, index: &Index, change: Change) -> laravel::Result<()> {
+    /// Store `change` to the index, then apply it in memory, and compact in the background
+    /// once that makes compaction due.
+    async fn write(self: &Arc<Self>, index: &Index, change: Change) -> laravel::Result<()> {
         let shard = self.shard(index).await?;
         let version = self.version();
         let file = format!("{version}.json");
@@ -219,9 +237,21 @@ impl Lexicon {
             .put(&format!("{}/log/{file}", self.dir(&index.name)), bytes)
             .await?;
 
-        let mut state = write(&shard.state);
-        state.collection.apply(version, &change);
-        state.logs.insert(file, (version, size));
+        let due = {
+            let mut state = write(&shard.state);
+            state.collection.apply(version, &change);
+            state.logs.insert(file, (version, size));
+            state.due(self.config.compact_after)
+        };
+        if due && !shard.scheduled.swap(true, Ordering::AcqRel) {
+            let lexicon = Arc::clone(self);
+            let name = index.name.clone();
+            laravel::task::background(async move {
+                let compacted = lexicon.compact(&name, &shard).await;
+                shard.scheduled.store(false, Ordering::Release);
+                compacted
+            })?;
+        }
 
         Ok(())
     }
@@ -350,14 +380,14 @@ impl Lexicon {
         }
         state.loaded = true;
 
-        let bytes: usize = state.logs.values().map(|(_, size)| size).sum();
-        Ok(state.logs.len() >= self.config.compact_after || bytes >= COMPACT_BYTES)
+        Ok(state.due(self.config.compact_after))
     }
 
     /// Write the log files no manifest covers as a new segment, or merge every segment into one
     /// once there are [`MERGE_AT`], then write a manifest that lists them. It holds a cache lock
     /// so that two processes don't compact the same index at once.
     async fn compact(&self, name: &str, shard: &Shard) -> laravel::Result<()> {
+        let _compacting = shard.compacting.lock().await;
         let dir = self.dir(name);
         laravel::cache::lock(&format!("lexicon:compact:{dir}"), 5.minutes())?
             .get(async || {
@@ -374,7 +404,7 @@ impl Lexicon {
                         state
                             .segments
                             .iter()
-                            .map(|(id, _)| id.clone())
+                            .map(|(id, segment)| (id.clone(), Arc::clone(segment)))
                             .collect::<Vec<_>>(),
                         state.collection.live(),
                         state.collection.memtable(),
@@ -387,21 +417,37 @@ impl Lexicon {
                 // time, and drops deletions older than any write that could still be racing
                 // them...
                 let merge = segments.len() + 1 >= MERGE_AT;
+                let (segments, loaded): (Vec<String>, Vec<Arc<Segment>>) =
+                    segments.into_iter().unzip();
                 let forget_before = Ulid::from_datetime(SystemTime::now() - KEEP_DELETIONS_FOR);
                 let keep = move |entry: &collection::Entry| {
                     !merge || entry.fields.is_some() || entry.version >= forget_before
                 };
                 let mut builder = Builder::new(&shard.schema);
+                let mut embedded = memtable
+                    .iter()
+                    .filter(|entry| entry.embedding.is_some())
+                    .count();
+                if merge {
+                    embedded += loaded
+                        .iter()
+                        .zip(&live)
+                        .map(|(segment, live)| segment.vectors.live(live))
+                        .sum::<usize>();
+                }
+                builder.reserve_vectors(embedded);
                 let mut docs = DocsWriter::default();
                 if merge {
-                    for (id, live) in segments.iter().zip(live) {
+                    // ...with each embedding from the loaded segment's vectors...
+                    for ((id, live), segment) in segments.iter().zip(live).zip(loaded) {
                         let bytes = get(&disk, &format!("{dir}/segments/{id}.docs"))
                             .await?
                             .ok_or_else(|| missing(&dir, id))?;
                         (builder, docs) = laravel::task::spawn_blocking(move || {
                             let mut slot = 0;
-                            segment::read_docs(&bytes, |entry| {
+                            segment::read_docs(&bytes, |mut entry| {
                                 if *live.get(slot).ok_or_else(corrupt)? && keep(&entry) {
+                                    entry.embedding = segment.vectors.get(slot as u32);
                                     builder.push(&entry);
                                     docs.push(&entry)?;
                                 }
@@ -632,10 +678,14 @@ async fn fetch_segment(
     let bytes = get(disk, &format!("{dir}/segments/{id}.docs"))
         .await?
         .ok_or_else(|| missing(dir, id))?;
+    // The old segment's vectors keep each embedding, unless the dimensions changed...
     let mut builder = Builder::new(schema);
     laravel::task::spawn_blocking(move || {
-        segment::read_docs(&bytes, |entry| {
+        let mut slot = 0;
+        segment::read_docs(&bytes, |mut entry| {
+            entry.embedding = segment.vectors.get(slot);
             builder.push(&entry);
+            slot += 1;
             Ok(())
         })?;
         Ok::<_, laravel::Error>(builder.finish())

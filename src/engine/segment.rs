@@ -8,7 +8,8 @@
 //!   can add one. The sections are the schema, the keys, the versions, the word index, one
 //!   column of values for each filterable or sortable field, and, for a model with embeddings,
 //!   each document's embedding as 8-bit codes.
-//! - `{id}.docs`: every document's marked fields as JSON, in blocks of 1,024 compressed with LZ4.
+//! - `{id}.docs`: every document's marked fields as JSON, in blocks of 1,024 compressed with LZ4,
+//!   without its embedding, which the `.idx` file holds.
 //!   A process reads it only to build the segment again after the model's marks change, or to
 //!   merge segments, one block at a time.
 
@@ -133,6 +134,11 @@ impl Builder {
         self.keys.is_empty()
     }
 
+    /// Make room for `rows` more embeddings.
+    pub(crate) fn reserve_vectors(&mut self, rows: usize) {
+        self.vectors.reserve(rows);
+    }
+
     pub(crate) fn finish(mut self) -> Segment {
         self.text.sort();
         self.text.pack();
@@ -167,11 +173,19 @@ impl Segment {
         out.0.extend_from_slice(&FORMAT.to_le_bytes());
         out.0.extend_from_slice(&self.tokenizer.to_le_bytes());
 
+        // Each section goes straight into the file, after a length of five varint bytes that's
+        // filled in once the section is written, so the largest, the vectors, is never copied...
         let mut section = |tag: u8, write: &dyn Fn(&mut Writer)| {
-            let mut body = Writer::default();
-            write(&mut body);
             out.0.push(tag);
-            out.bytes(&body.0);
+            let start = out.0.len();
+            out.0.extend_from_slice(&[0; 5]);
+            write(&mut out);
+            let mut length = (out.0.len() - start - 5) as u64;
+            for byte in &mut out.0[start..start + 5] {
+                *byte = (length & 0x7f) as u8 | 0x80;
+                length >>= 7;
+            }
+            out.0[start + 4] &= 0x7f;
         };
         let schema = serde_json::to_vec(&self.schema)?;
         section(SCHEMA, &|body| body.0.extend_from_slice(&schema));
@@ -196,7 +210,12 @@ impl Segment {
             }
         });
         if self.schema.dimensions.is_some() {
-            section(VECTORS, &|body| self.vectors.encode(body));
+            section(VECTORS, &|body| {
+                // The vectors are most of a segment with embeddings, so make room for them at
+                // once rather than doubling the file's buffer as they're written...
+                body.0.reserve(self.vectors.encoded_len());
+                self.vectors.encode(body);
+            });
         }
 
         let checksum = crc32(&out.0);

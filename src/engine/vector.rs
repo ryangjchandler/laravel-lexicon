@@ -120,6 +120,26 @@ impl Vectors {
         self.bits.extend(signs(&embedding.codes));
     }
 
+    /// Make room for `rows` more embeddings at once, so a large segment's codes aren't copied
+    /// each time they outgrow their buffer.
+    pub(crate) fn reserve(&mut self, rows: usize) {
+        if self.dimensions == 0 {
+            return;
+        }
+        self.slots.reserve_exact(rows);
+        self.scales.reserve_exact(rows);
+        self.codes.reserve_exact(rows * self.dimensions);
+        self.bits.reserve_exact(rows * self.words());
+    }
+
+    /// How many of the rows `live` keeps, by slot.
+    pub(crate) fn live(&self, live: &[bool]) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| live.get(**slot as usize).copied().unwrap_or(false))
+            .count()
+    }
+
     pub(crate) const fn dimensions(&self) -> usize {
         self.dimensions
     }
@@ -130,6 +150,15 @@ impl Vectors {
 
     fn words(&self) -> usize {
         self.dimensions.div_ceil(64)
+    }
+
+    /// The embedding of `slot`, if it has one.
+    pub(crate) fn get(&self, slot: u32) -> Option<Embedding> {
+        let row = self.slots.binary_search(&slot).ok()?;
+        Some(Embedding {
+            scale: self.scales[row],
+            codes: self.codes[row * self.dimensions..][..self.dimensions].to_vec(),
+        })
     }
 
     pub(crate) fn slot(&self, row: usize) -> u32 {
@@ -160,6 +189,11 @@ impl Vectors {
     pub(crate) fn similarity(&self, row: usize, query: &Embedding) -> f32 {
         let codes = &self.codes[row * self.dimensions..][..self.dimensions];
         dot(codes, &query.codes) as f32 * self.scales[row] * query.scale
+    }
+
+    /// About how many bytes [`encode`](Self::encode) writes.
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.len() * (self.dimensions + 9) + 20
     }
 
     pub(crate) fn encode(&self, out: &mut Writer) {

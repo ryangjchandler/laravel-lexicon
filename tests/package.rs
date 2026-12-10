@@ -60,6 +60,27 @@ impl Searchable for Recipe {
     }
 }
 
+/// `Recipe` as an older deploy marked it: the same embeddings, but nothing filterable. A deploy of
+/// `Recipe` with `SEARCH_PREFIX=old_` reads the same index.
+#[model(
+    table = "recipes",
+    searchable(index = "old_recipes", embedding(dimensions = 70))
+)]
+pub struct OldRecipe {
+    pub id: i64,
+    #[search]
+    pub title: String,
+    #[search]
+    pub body: String,
+    pub published: bool,
+}
+
+impl Searchable for OldRecipe {
+    fn embedding_input(&self) -> Option<String> {
+        Some(self.body.clone())
+    }
+}
+
 /// A stand-in for an embedding model: each word about pasta, soup, or dessert adds to that
 /// meaning's dimension, and every text has a little of the last one, so none is all zeros. The
 /// dimensions span two 64-bit words of sign bits.
@@ -397,12 +418,18 @@ async fn fresh_search(storage: &Storage, terms: &str) -> laravel::Result<Vec<i64
 
 /// The newest manifest of the `posts` index.
 fn manifest(storage: &Storage) -> serde_json::Value {
+    manifest_of(storage, "posts")
+}
+
+/// The newest manifest of the index `name`.
+fn manifest_of(storage: &Storage, name: &str) -> serde_json::Value {
+    let dir = format!("lexicon/{name}/manifest");
     let newest = storage
-        .files("lexicon/posts/manifest")
+        .files(&dir)
         .into_iter()
         .max()
         .expect("the index has a manifest");
-    let bytes = std::fs::read(storage.0.join("lexicon/posts/manifest").join(newest)).unwrap();
+    let bytes = std::fs::read(storage.0.join(&dir).join(newest)).unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
@@ -847,4 +874,61 @@ async fn hybrid_searches_fuse_words_and_meaning() -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+#[laravel::test]
+async fn merges_and_new_marks_keep_embeddings() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let old = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "1")
+        .create();
+    let mut pasta = Vec::new();
+    for round in 0..11 {
+        let body = if round % 2 == 0 {
+            "Spaghetti."
+        } else {
+            "Broth."
+        };
+        let id = old
+            .scope(async || {
+                Ok::<_, laravel::Error>(
+                    create!(OldRecipe {
+                        title: format!("Dish {round}"),
+                        body,
+                        published: true,
+                    })
+                    .await?
+                    .id,
+                )
+            })
+            .await?;
+        if round % 2 == 0 {
+            pasta.push(id);
+        }
+        old.tick("lexicon-refresh").await?;
+    }
+    // Ten segments merged into one, and the eleventh followed...
+    let segments = manifest_of(&storage, "old_recipes")["segments"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(segments, 2);
+
+    // The new deploy marks a filterable field, so it builds both segments again...
+    let new = configure(&storage)
+        .with_env("SEARCH_PREFIX", "old_")
+        .create();
+    let mut found = new
+        .scope(async || {
+            Recipe::search("carbonara")
+                .semantic()
+                .min_similarity(0.5)
+                .keys()
+                .await
+        })
+        .await?;
+    found.sort_unstable();
+    assert_eq!(found, pasta);
+
+    Ok(())
 }
