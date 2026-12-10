@@ -21,6 +21,7 @@ mod codec;
 mod collection;
 mod column;
 mod segment;
+mod terms;
 mod text;
 mod vector;
 
@@ -129,11 +130,13 @@ struct State {
 }
 
 impl State {
-    /// Whether the log files no manifest covers are due for compaction: `compact_after` of them,
-    /// or [`COMPACT_BYTES`].
+    /// Whether the index is due for compaction: `compact_after` log files no manifest covers, or
+    /// [`COMPACT_BYTES`] of them, or a segment this process had to build again.
     fn due(&self, compact_after: usize) -> bool {
         let bytes: usize = self.logs.values().map(|(_, size)| size).sum();
-        self.logs.len() >= compact_after || bytes >= COMPACT_BYTES
+        self.logs.len() >= compact_after
+            || bytes >= COMPACT_BYTES
+            || self.segments.iter().any(|(_, segment)| segment.rebuilt)
     }
 
     fn new(schema: &Schema) -> Self {
@@ -435,10 +438,19 @@ impl Lexicon {
                 let mut small: Vec<usize> = (0..segments.len())
                     .filter(|source| counts[*source] < most / 2)
                     .collect();
+                // A segment this process built again from its documents is rewritten, so later
+                // processes needn't build it again, as many at a time as fit `MERGE_BYTES`...
                 let mut merging = vec![false; segments.len()];
+                let mut rows = memtable.len();
+                for source in (0..segments.len()).filter(|source| loaded[*source].rebuilt) {
+                    if !merging.contains(&true) || rows + counts[source] <= most {
+                        rows += counts[source];
+                        merging[source] = true;
+                    }
+                }
+                small.retain(|source| !merging[*source]);
                 if small.len() + 1 >= MERGE_AT {
                     small.sort_by_key(|source| counts[*source]);
-                    let mut rows = memtable.len();
                     for (taken, source) in small.into_iter().enumerate() {
                         if taken >= 2 && rows + counts[source] > most {
                             break;
@@ -753,7 +765,10 @@ async fn fetch_segment(
             slot += 1;
             Ok(())
         })?;
-        Ok::<_, laravel::Error>(builder.finish())
+        Ok::<_, laravel::Error>(Segment {
+            rebuilt: true,
+            ..builder.finish()
+        })
     })
     .await?
 }

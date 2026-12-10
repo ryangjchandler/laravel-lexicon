@@ -17,6 +17,7 @@ use ulid::Ulid;
 
 use super::column::Value;
 use super::segment::{Schema, Segment};
+use super::terms;
 use super::text::{self, FxHasher, TextIndex};
 use super::vector::{Embedding, RESCORE};
 
@@ -381,6 +382,42 @@ impl Collection {
             .collect();
         let sorts: Vec<Field> = search.sort.iter().map(|sort| locate(&sort.field)).collect();
 
+        // The filters typed among the terms, such as `tags:database`, each as the slots whose
+        // text field holds the words, or a column's value to compare...
+        let (words, typed) = terms::parse(&search.terms, |name| {
+            self.schema.text.iter().any(|field| field == name)
+                || self.schema.columns.iter().any(|column| column == name)
+        });
+        let indexes: Vec<&TextIndex> = self
+            .segments
+            .iter()
+            .map(|segment| &segment.text)
+            .chain([&self.text])
+            .collect();
+        let typed: Vec<Typed<'_>> = typed
+            .iter()
+            .map(|filter| {
+                let text = self
+                    .schema
+                    .text
+                    .iter()
+                    .position(|field| field == filter.field);
+                let column = self
+                    .schema
+                    .columns
+                    .iter()
+                    .position(|column| column == filter.field);
+                match (text, column) {
+                    (Some(text), column) if !filter.exact || column.is_none() => Typed::Slots(
+                        text::within(&indexes, text, filter.value, filter.exact, filter.last),
+                    ),
+                    (_, column) => {
+                        Typed::Equals(column.map_or(Field::Missing, Field::Column), filter.value)
+                    }
+                }
+            })
+            .collect();
+
         // A document that's alive and passes the filters, or `None`...
         let admit = |source: u32, slot: u32| -> Option<Doc<'_>> {
             let document = if source == MEMTABLE {
@@ -392,10 +429,21 @@ impl Collection {
                 (self.live[source as usize][slot] && !segment.deleted[slot])
                     .then_some(Doc::Segment(segment, slot))?
             };
-            filters
+            let position = if source == MEMTABLE {
+                self.segments.len()
+            } else {
+                source as usize
+            };
+            (filters
                 .iter()
                 .all(|(filter, field)| passes(filter, document.value(*field, &self.schema)))
-                .then_some(document)
+                && typed.iter().all(|typed| match typed {
+                    Typed::Slots(slots) => slots[position].binary_search(&slot).is_ok(),
+                    Typed::Equals(field, text) => {
+                        equals_text(document.value(*field, &self.schema), text)
+                    }
+                }))
+            .then_some(document)
         };
         let key = |source: u32, slot: u32| {
             admit(source, slot).map_or(Value::Null, |document| {
@@ -448,7 +496,7 @@ impl Collection {
         // Documents that match but that a semantic search doesn't score...
         let mut unscored = 0;
         match plan {
-            Plan::Text(_) if search.terms.trim().is_empty() => {
+            Plan::Text(_) if words.is_empty() => {
                 for (source, segment) in self.segments.iter().enumerate() {
                     for slot in 0..segment.len() {
                         consider(source as u32, slot as u32, 0.0);
@@ -459,7 +507,7 @@ impl Collection {
                 }
             }
             Plan::Text(weights) => {
-                for (source, slot, score) in self.text_hits(&search.terms, weights) {
+                for (source, slot, score) in self.text_hits(&words, weights) {
                     consider(source, slot, score);
                 }
             }
@@ -484,7 +532,7 @@ impl Collection {
                 // Rank the text matches and the semantic matches under the same filters, then
                 // fuse every one of them by weighted reciprocal rank...
                 let mut text: Vec<Scored> = self
-                    .text_hits(&search.terms, weights)
+                    .text_hits(&words, weights)
                     .into_iter()
                     .filter(|(source, slot, _)| admit(*source, *slot).is_some())
                     .collect();
@@ -782,6 +830,27 @@ pub(crate) fn plan(index: &Index, search: &Search) -> laravel::Result<Plan> {
         _ => Err(laravel::Error::msg(format!(
             "a search of `{model}` ranks in a way this version of Lexicon doesn't know; upgrade Lexicon"
         ))),
+    }
+}
+
+/// A filter typed among a search's terms.
+enum Typed<'a> {
+    /// The slots of each segment, then the memtable, that pass.
+    Slots(Vec<Vec<u32>>),
+    /// A column's value, which must equal the text, ignoring case.
+    Equals(Field, &'a str),
+}
+
+/// Whether `value` equals `text` as a search box types it: text ignoring case, and numbers and
+/// booleans as written.
+fn equals_text(value: Value<'_>, text: &str) -> bool {
+    match value {
+        Value::Str(value) => value.to_lowercase() == text.to_lowercase(),
+        Value::Int(value) => text.parse() == Ok(value),
+        Value::Uint(value) => text.parse() == Ok(value),
+        Value::Float(value) => text.parse() == Ok(value),
+        Value::Bool(value) => text.eq_ignore_ascii_case(if value { "true" } else { "false" }),
+        Value::Null | Value::Json(_) => false,
     }
 }
 

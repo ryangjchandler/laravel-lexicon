@@ -42,6 +42,20 @@ pub struct OldPost {
 
 impl Searchable for OldPost {}
 
+/// A bookmark with its tags in one comma-separated column.
+#[model(searchable)]
+pub struct Bookmark {
+    pub id: i64,
+    #[search]
+    pub title: String,
+    #[search]
+    pub tags: String,
+    #[search(filterable)]
+    pub owner: String,
+}
+
+impl Searchable for Bookmark {}
+
 /// A recipe, embedded from its body by [`meaning`].
 #[model(searchable(embedding(dimensions = 70)))]
 pub struct Recipe {
@@ -458,6 +472,114 @@ fn manifest_of(storage: &Storage, name: &str) -> serde_json::Value {
         .expect("the index has a manifest");
     let bytes = std::fs::read(storage.0.join(&dir).join(newest)).unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[laravel::test]
+async fn searches_match_quoted_words_as_phrases() -> laravel::Result<()> {
+    let storage = Storage::new();
+    // Two posts compact into a segment and the third stays in memory, so phrases read both...
+    let app = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "2")
+        .create();
+    let (recovery, pointers) = app
+        .scope(async || {
+            let recovery = post("Point in time recovery", "Restore.", "ops", 1).await?;
+            let pointers = post("Time to point at recovery", "In a pinch.", "ops", 1).await?;
+            Ok::<_, laravel::Error>((recovery.id, pointers.id))
+        })
+        .await?;
+    app.tick("lexicon-refresh").await?;
+    assert_eq!(manifest(&storage)["segments"].as_array().unwrap().len(), 1);
+    app.scope(async || {
+        let carbonara = post(
+            "Carbonara",
+            "Point in time, carbonara cooks fast.",
+            "pasta",
+            1,
+        )
+        .await?
+        .id;
+        let search = async |terms: &str| {
+            let mut keys: Vec<i64> = Post::search(terms).keys().await?;
+            keys.sort_unstable();
+            Ok::<_, laravel::Error>(keys)
+        };
+
+        // Unquoted, the words may come in any order and field...
+        assert_eq!(search("point time").await?, [recovery, pointers, carbonara]);
+        // ...but a phrase's words must follow each other in one field, in order...
+        assert_eq!(search("\"point in time\"").await?, [recovery, carbonara]);
+        assert_eq!(search("\"point in time\" recovery").await?, [recovery]);
+        assert!(search("\"time in point\"").await?.is_empty());
+        assert!(search("\"recovery restore\"").await?.is_empty());
+        // ...spelled as written, without typos or a prefix.
+        assert_eq!(search("\"carbonara\"").await?, [carbonara]);
+        assert!(search("\"crabonara\"").await?.is_empty());
+        assert!(search("\"carbon\"").await?.is_empty());
+        assert_eq!(search("\"point in tim").await?, Vec::<i64>::new());
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn searches_filter_by_fields_typed_in_the_terms() -> laravel::Result<()> {
+    let storage = Storage::new();
+    // Three bookmarks compact into a segment and the fourth stays in memory, so the filters read
+    // both...
+    let app = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "3")
+        .create();
+    let ids = app
+        .scope(async || {
+            let bookmark = async |title: &str, tags: &str, owner: &str| {
+                Ok::<_, laravel::Error>(create!(Bookmark { title, tags, owner }).await?.id)
+            };
+            let nightly = bookmark("Nightly backups", "database,postgres", "Ryan").await?;
+            let offsite = bookmark("Offsite backups", "storage,s3", "Ryan").await?;
+            let restore = bookmark("Database backups at 10:30", "ops", "Taylor").await?;
+            let tuning = bookmark("Query tuning", "database,performance", "Taylor").await?;
+            Ok::<_, laravel::Error>((nightly, offsite, restore, tuning))
+        })
+        .await?;
+    app.tick("lexicon-refresh").await?;
+    assert_eq!(
+        manifest_of(&storage, "bookmarks")["segments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (nightly, offsite, restore, tuning) = ids;
+    app.scope(async || {
+        let search = async |terms: &str| {
+            let mut keys: Vec<i64> = Bookmark::search(terms).keys().await?;
+            keys.sort_unstable();
+            Ok::<_, laravel::Error>(keys)
+        };
+
+        // The field filter keeps bookmarks tagged "database", not those that only mention it...
+        assert_eq!(search("backups tags:database").await?, [nightly]);
+        assert_eq!(search("tags:database backups").await?, [nightly]);
+        assert_eq!(search("tags:database").await?, [nightly, tuning]);
+        // ...with a prefix and typos, unless the value is quoted...
+        assert_eq!(search("backups tags:datab").await?, [nightly]);
+        assert!(search("backups tags:\"datab\"").await?.is_empty());
+        assert_eq!(search("backups tags:databse").await?, [nightly]);
+        assert!(search("backups tags:\"databse\"").await?.is_empty());
+        assert_eq!(search("tags:\"database\" backups").await?, [nightly]);
+        // A quoted value of several words is a phrase in that field...
+        assert_eq!(search("tags:\"database postgres\"").await?, [nightly]);
+        assert!(search("tags:\"postgres database\"").await?.is_empty());
+        // ...every filter must pass, and a filterable field compares its whole value...
+        assert_eq!(search("tags:database owner:taylor").await?, [tuning]);
+        assert_eq!(search("backups owner:\"ryan\"").await?, [nightly, offsite]);
+        assert!(search("owner:ry").await?.is_empty());
+        // ...while a name that isn't a field stays a search word.
+        assert_eq!(search("10:30").await?, [restore]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
 }
 
 #[laravel::test]

@@ -6,8 +6,8 @@
 //! - `{id}.idx`: the magic bytes, the format version, and tagged sections, then a CRC-32 of
 //!   everything before it. A reader skips a section whose tag it doesn't know, so a later version
 //!   can add one. The sections are the schema, the keys, the versions, the word index, one
-//!   column of values for each filterable or sortable field, and, for a model with embeddings,
-//!   each document's embedding as 8-bit codes.
+//!   column of values for each filterable or sortable field, each word's positions, and, for a
+//!   model with embeddings, each document's embedding as 8-bit codes.
 //! - `{id}.docs`: every document's marked fields as JSON, in blocks of 1,024 compressed with LZ4,
 //!   without its embedding, which the `.idx` file holds.
 //!   A process reads it only to build the segment again after the model's marks change, or to
@@ -39,6 +39,8 @@ const VERSIONS: u8 = 3;
 const TEXT: u8 = 4;
 const COLUMNS: u8 = 5;
 const VECTORS: u8 = 6;
+/// Each word's positions, for phrases. Lexicon 0.2 skips it.
+const POSITIONS: u8 = 7;
 
 /// What a segment is built for: the fields a search matches as text, in order, the fields it
 /// filters or orders by, and the dimensions of the model's embeddings.
@@ -84,6 +86,9 @@ pub(crate) struct Segment {
     /// The values of each of the schema's columns, by slot.
     pub columns: Vec<Column>,
     pub vectors: Vectors,
+    /// Whether this process built the segment again from its documents, because its file was
+    /// built for other marks or another tokenizer, so compaction should rewrite it.
+    pub rebuilt: bool,
 }
 
 /// Builds a segment one entry at a time, so a merge needn't hold every document at once.
@@ -155,6 +160,7 @@ impl Builder {
             text: self.text,
             columns: self.columns.into_iter().map(Column::new).collect(),
             vectors: self.vectors,
+            rebuilt: false,
         }
     }
 }
@@ -213,6 +219,7 @@ impl Segment {
             }
         });
         section(TEXT, &|body| self.text.encode(body));
+        section(POSITIONS, &|body| self.text.encode_positions(body));
         section(COLUMNS, &|body| {
             for column in &self.columns {
                 for slot in 0..self.len() {
@@ -278,6 +285,7 @@ impl Segment {
 
         let (mut schema, mut keys, mut versions, mut text, mut columns, mut vectors) =
             (None, None, None, None, None, None);
+        let mut positions = None;
         while !input.is_empty() {
             let tag = input.byte()?;
             let body = input.bytes()?;
@@ -296,6 +304,7 @@ impl Segment {
                 TEXT => text = Some(section),
                 COLUMNS => columns = Some(section),
                 VECTORS => vectors = Some(section),
+                POSITIONS => positions = Some(section),
                 // A section from a later version of the format...
                 _ => {}
             }
@@ -319,7 +328,11 @@ impl Segment {
             versions.push(Ulid(u128::from_le_bytes(version)));
             deleted.push(versions_input.byte()? != 0);
         }
-        let text = TextIndex::decode(schema.text.clone(), &mut text_input)?;
+        // A segment of an older tokenizer holds no positions, and is built again...
+        if tokenizer >= 2 && positions.is_none() {
+            return Err(corrupt());
+        }
+        let text = TextIndex::decode(schema.text.clone(), &mut text_input, positions)?;
         let mut columns = Vec::with_capacity(schema.columns.len());
         for _ in &schema.columns {
             let mut column = Vec::with_capacity(slots);
@@ -342,6 +355,7 @@ impl Segment {
             text,
             columns,
             vectors,
+            rebuilt: false,
         })
     }
 }

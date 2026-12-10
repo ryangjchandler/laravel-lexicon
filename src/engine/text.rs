@@ -81,9 +81,10 @@ struct Posting {
     count: u16,
 }
 
-/// The version of how [`words`] splits text, which a segment records, so a segment split another
-/// way is built again.
-pub(crate) const TOKENIZER: u16 = 1;
+/// The version of how [`words`] splits text and what the index keeps of it, which a segment
+/// records, so a segment built another way is built again. Version 2 keeps each word's positions,
+/// for phrases.
+pub(crate) const TOKENIZER: u16 = 2;
 
 /// The words of every document's text fields, built for one set of fields.
 ///
@@ -106,6 +107,15 @@ pub(crate) struct TextIndex {
     /// then the varint of its count shifted left by [`field_bits`] and or'd with its field.
     starts: Vec<u32>,
     packed: Vec<u8>,
+    /// Each word's positions, by ID, until [`pack`](Self::pack): each of its postings' positions
+    /// in its field, in order, `count` of them each. A position is the word's place among its
+    /// field's words, from 0.
+    positions: Vec<Vec<u32>>,
+    /// Each word's positions once packed: where each word's start in `packed_positions`, by ID,
+    /// then the end. Each posting's positions are varints, the first as it is and each other as
+    /// its distance from the one before.
+    position_starts: Vec<u32>,
+    packed_positions: Vec<u8>,
     /// How many documents hold each word, by ID.
     frequencies: Vec<u32>,
     /// The word IDs each slot holds, to remove the slot's postings. Empty for a segment, which
@@ -117,8 +127,8 @@ pub(crate) struct TextIndex {
     lengths: Vec<u32>,
     total_lengths: Vec<u64>,
     documents: u32,
-    /// Each word and field of the document being inserted, reused between inserts.
-    scratch: Vec<(u32, u16)>,
+    /// Each word, field, and position of the document being inserted, reused between inserts.
+    scratch: Vec<(u32, u16, u32)>,
 }
 
 impl TextIndex {
@@ -133,6 +143,9 @@ impl TextIndex {
             postings: Vec::new(),
             starts: Vec::new(),
             packed: Vec::new(),
+            positions: Vec::new(),
+            position_starts: Vec::new(),
+            packed_positions: Vec::new(),
             frequencies: Vec::new(),
             slot_words: Vec::new(),
             removable: true,
@@ -157,19 +170,135 @@ impl TextIndex {
         debug_assert!(!self.removable);
         let bits = field_bits(self.fields.len());
         let mut out = Writer::default();
+        let mut positions_out = Writer::default();
         self.starts.reserve(self.postings.len() + 1);
-        for postings in std::mem::take(&mut self.postings) {
+        self.position_starts.reserve(self.postings.len() + 1);
+        let positions = std::mem::take(&mut self.positions);
+        for (postings, positions) in std::mem::take(&mut self.postings)
+            .into_iter()
+            .zip(positions)
+        {
             self.starts.push(offset(out.0.len()));
+            self.position_starts.push(offset(positions_out.0.len()));
             let mut previous = 0;
+            let mut positions = positions.into_iter();
             for posting in postings {
                 out.varint(u64::from(posting.slot - previous));
                 out.varint(u64::from(posting.count) << bits | u64::from(posting.field));
                 previous = posting.slot;
+                let mut before = 0;
+                for position in positions.by_ref().take(usize::from(posting.count)) {
+                    positions_out.varint(u64::from(position - before));
+                    before = position;
+                }
             }
         }
         self.starts.push(offset(out.0.len()));
+        self.position_starts.push(offset(positions_out.0.len()));
         out.0.shrink_to_fit();
+        positions_out.0.shrink_to_fit();
         self.packed = out.0;
+        self.packed_positions = positions_out.0;
+    }
+
+    /// The slots among `candidates`, which are sorted, where the words `ids` follow each other
+    /// in order in one field, or in `field` when it's given.
+    fn phrase(&self, ids: &[u32], candidates: &[u32], field: Option<usize>) -> Vec<u32> {
+        if ids.len() < 2 {
+            return candidates.to_vec();
+        }
+        // The slots and fields that hold every word...
+        let pairs = |id: u32| -> Vec<(u32, u16)> {
+            self.postings(id)
+                .filter(|posting| {
+                    candidates.binary_search(&posting.slot).is_ok()
+                        && field.is_none_or(|field| usize::from(posting.field) == field)
+                })
+                .map(|posting| (posting.slot, posting.field))
+                .collect()
+        };
+        let mut wanted = pairs(ids[0]);
+        for id in &ids[1..] {
+            let other = pairs(*id);
+            wanted.retain(|pair| other.binary_search(pair).is_ok());
+        }
+        // ...where some position of the first word has each other word just after it.
+        let positions: Vec<(Vec<u32>, Vec<u32>)> = ids
+            .iter()
+            .map(|id| self.positions_of(*id, &wanted))
+            .collect();
+
+        let mut slots: Vec<u32> = Vec::new();
+        for (at, (slot, _)) in wanted.iter().enumerate() {
+            if slots.last() == Some(slot) {
+                continue;
+            }
+            let follows = of(&positions[0], at).iter().any(|start| {
+                positions[1..].iter().enumerate().all(|(offset, word)| {
+                    of(word, at)
+                        .binary_search(&(start + offset as u32 + 1))
+                        .is_ok()
+                })
+            });
+            if follows {
+                slots.push(*slot);
+            }
+        }
+        slots
+    }
+
+    /// The ID and name of `word`, if a document holds it.
+    fn exact(&self, word: &str) -> Option<(u32, &str)> {
+        self.ids
+            .get_key_value(word)
+            .filter(|(_, id)| self.frequencies[**id as usize] > 0)
+            .map(|(name, id)| (*id, &**name))
+    }
+
+    /// The positions of each of `wanted`'s slots and fields among the postings of the word `id`,
+    /// which holds every one of them, in one buffer: those of `wanted[at]` are
+    /// `flat[starts[at]..starts[at + 1]]`. `wanted` is sorted by slot and field.
+    fn positions_of(&self, id: u32, wanted: &[(u32, u16)]) -> (Vec<u32>, Vec<u32>) {
+        let index = id as usize;
+        let mut flat = Vec::new();
+        let mut starts = Vec::with_capacity(wanted.len() + 1);
+        starts.push(0);
+        let mut wanted = wanted.iter().peekable();
+        let mut list = self.positions.get(index).map_or(&[][..], Vec::as_slice);
+        let mut packed = if self.position_starts.is_empty() {
+            &[][..]
+        } else {
+            &self.packed_positions
+                [self.position_starts[index] as usize..self.position_starts[index + 1] as usize]
+        };
+        for posting in self.postings(id) {
+            if wanted.peek().is_none() {
+                break;
+            }
+            let count = usize::from(posting.count);
+            let keep = wanted
+                .next_if(|next| **next == (posting.slot, posting.field))
+                .is_some();
+            if self.position_starts.is_empty() {
+                let (positions, rest) = list.split_at(count.min(list.len()));
+                if keep {
+                    flat.extend_from_slice(positions);
+                }
+                list = rest;
+            } else {
+                let mut position = 0_u32;
+                for _ in 0..count {
+                    position = position.wrapping_add(varint(&mut packed) as u32);
+                    if keep {
+                        flat.push(position);
+                    }
+                }
+            }
+            if keep {
+                starts.push(offset(flat.len()));
+            }
+        }
+        (flat, starts)
     }
 
     /// The postings of the word `id`, in order.
@@ -229,6 +358,7 @@ impl TextIndex {
         self.ids.insert(name.clone(), id);
         self.names.push(name);
         self.postings.push(Vec::new());
+        self.positions.push(Vec::new());
         self.frequencies.push(0);
         self.unsorted.push(id);
         id
@@ -254,9 +384,9 @@ impl TextIndex {
             let field = u16::try_from(position).unwrap_or(u16::MAX);
             let mut length = 0;
             for word in words(text) {
-                length += 1;
                 let id = self.id(&word);
-                occurrences.push((id, field));
+                occurrences.push((id, field, length));
+                length += 1;
             }
             self.lengths[index * width + position] = length;
             self.total_lengths[position] += u64::from(length);
@@ -266,21 +396,34 @@ impl TextIndex {
         let mut held = Vec::new();
         let mut start = 0;
         while start < occurrences.len() {
-            let (id, field) = occurrences[start];
+            let (id, field, _) = occurrences[start];
             let end = occurrences[start..]
                 .iter()
-                .position(|occurrence| *occurrence != (id, field))
+                .position(|occurrence| (occurrence.0, occurrence.1) != (id, field))
                 .map_or(occurrences.len(), |offset| start + offset);
             let count = u16::try_from(end - start).unwrap_or(u16::MAX);
             let posting = Posting { slot, field, count };
+            let added = occurrences[start..end]
+                .iter()
+                .take(usize::from(count))
+                .map(|occurrence| occurrence.2);
             let postings = &mut self.postings[id as usize];
+            let positions = &mut self.positions[id as usize];
             match postings.last() {
                 Some(last) if (last.slot, last.field) > (slot, field) => {
                     let at =
                         postings.partition_point(|other| (other.slot, other.field) < (slot, field));
+                    let before: usize = postings[..at]
+                        .iter()
+                        .map(|other| usize::from(other.count))
+                        .sum();
                     postings.insert(at, posting);
+                    positions.splice(before..before, added);
                 }
-                _ => postings.push(posting),
+                _ => {
+                    postings.push(posting);
+                    positions.extend(added);
+                }
             }
             if held.last() != Some(&id) {
                 held.push(id);
@@ -308,7 +451,16 @@ impl TextIndex {
             let postings = &mut self.postings[id as usize];
             let start = postings.partition_point(|posting| posting.slot < slot);
             let end = start + postings[start..].partition_point(|posting| posting.slot == slot);
+            let count = |postings: &[Posting]| -> usize {
+                postings
+                    .iter()
+                    .map(|posting| usize::from(posting.count))
+                    .sum()
+            };
+            let before = count(&postings[..start]);
+            let removed = count(&postings[start..end]);
             postings.drain(start..end);
+            self.positions[id as usize].drain(before..before + removed);
             self.frequencies[id as usize] -= 1;
         }
         let width = self.fields.len();
@@ -358,10 +510,8 @@ impl TextIndex {
                     .collect();
             }
             return self
-                .ids
-                .get_key_value(word)
-                .filter(|(_, id)| self.frequencies[**id as usize] > 0)
-                .map(|(name, id)| (*id, &**name, 0))
+                .exact(word)
+                .map(|(id, name)| (id, name, 0))
                 .into_iter()
                 .collect();
         }
@@ -535,8 +685,28 @@ impl TextIndex {
         }
     }
 
-    /// Read an index that [`encode`](Self::encode) wrote for `fields`.
-    pub(crate) fn decode(fields: Vec<String>, input: &mut Reader<'_>) -> laravel::Result<Self> {
+    /// Write each word's positions, in the order [`encode`](Self::encode) writes the words.
+    pub(crate) fn encode_positions(&self, out: &mut Writer) {
+        for id in self
+            .sorted
+            .iter()
+            .filter(|id| self.frequencies[**id as usize] > 0)
+        {
+            let id = *id as usize;
+            out.bytes(
+                &self.packed_positions
+                    [self.position_starts[id] as usize..self.position_starts[id + 1] as usize],
+            );
+        }
+    }
+
+    /// Read an index that [`encode`](Self::encode) wrote for `fields`, with the positions that
+    /// [`encode_positions`](Self::encode_positions) wrote, if the segment holds them.
+    pub(crate) fn decode(
+        fields: Vec<String>,
+        input: &mut Reader<'_>,
+        mut positions: Option<Reader<'_>>,
+    ) -> laravel::Result<Self> {
         let width = fields.len();
         let mut index = Self::sealed(fields);
         index.documents = input.u32()?;
@@ -546,6 +716,7 @@ impl TextIndex {
         index.frequencies.reserve(words);
         index.starts.reserve(words + 1);
         let mut packed = Writer::default();
+        let mut packed_positions = Writer::default();
         let mut slots = 0_u32;
         let mut previous_name: Option<&str> = None;
         for id in 0..words {
@@ -561,6 +732,7 @@ impl TextIndex {
             let mut postings = Reader::new(bytes);
             let mut slot = 0_u32;
             let mut frequency = 0;
+            let mut occurrences = 0_u64;
             while !postings.is_empty() {
                 let delta = postings.u32()?;
                 if frequency == 0 || delta > 0 {
@@ -574,6 +746,22 @@ impl TextIndex {
                 {
                     return Err(corrupt());
                 }
+                occurrences += packed >> bits;
+            }
+            // ...and that the word has a position for each occurrence, each fitting a `u32`...
+            if let Some(positions) = &mut positions {
+                let bytes = positions.bytes()?;
+                let mut reader = Reader::new(bytes);
+                let mut read = 0;
+                while !reader.is_empty() {
+                    reader.u32()?;
+                    read += 1;
+                }
+                if read != occurrences {
+                    return Err(corrupt());
+                }
+                index.position_starts.push(offset(packed_positions.0.len()));
+                packed_positions.0.extend_from_slice(bytes);
             }
             if frequency > 0 {
                 slots = slots.max(slot + 1);
@@ -590,6 +778,10 @@ impl TextIndex {
         }
         index.starts.push(offset(packed.0.len()));
         index.packed = packed.0;
+        if positions.is_some() {
+            index.position_starts.push(offset(packed_positions.0.len()));
+            index.packed_positions = packed_positions.0;
+        }
         let lengths = input.count()?;
         if (width == 0 && lengths != 0) || (width != 0 && lengths % width != 0) {
             return Err(corrupt());
@@ -616,14 +808,25 @@ struct Stats<'a> {
 }
 
 /// The slots of each index that hold every word of `terms`, the last word as a prefix of one of
-/// theirs, allowing [`typos_allowed`] typos in each, with their BM25 scores, in slot order. Terms
+/// theirs, allowing [`typos_allowed`] typos in each, with their BM25 scores, in slot order. Words
+/// in quotes match as spelled, and must follow each other in one field. Terms
 /// without a word match nothing.
 ///
 /// The indexes are built for the same fields, in the order of `weights`. Their documents count
 /// together, so a document scores the same whichever index holds it.
 pub(crate) fn search(indexes: &[&TextIndex], terms: &str, weights: &[f32]) -> Vec<Vec<(u32, f32)>> {
     let nothing = || vec![Vec::new(); indexes.len()];
-    let query: Vec<Cow<'_, str>> = words(terms).collect();
+    // Each word, and the phrase it's quoted in, if any. An unclosed quote runs to the end...
+    let mut query: Vec<(Cow<'_, str>, Option<usize>)> = Vec::new();
+    let mut phrases = 0;
+    for (part, piece) in terms.split('"').enumerate() {
+        let quoted = part % 2 == 1;
+        let start = query.len();
+        query.extend(words(piece).map(|word| (word, quoted.then_some(phrases))));
+        if quoted && query.len() > start {
+            phrases += 1;
+        }
+    }
     if query.is_empty() {
         return nothing();
     }
@@ -650,11 +853,19 @@ pub(crate) fn search(indexes: &[&TextIndex], terms: &str, weights: &[f32]) -> Ve
     // across them, so a word scores the same whichever index holds it...
     let mut matches = Vec::with_capacity(query.len());
     let mut totals = Vec::with_capacity(query.len());
-    for (position, word) in query.iter().enumerate() {
+    for (position, (word, phrase)) in query.iter().enumerate() {
+        // A quoted word matches as it's spelled, without typos or a prefix...
         let prefix = position == query.len() - 1;
         let found: Vec<Vec<(u32, &str, u32)>> = indexes
             .iter()
-            .map(|index| index.similar(word, prefix))
+            .map(|index| match phrase {
+                Some(_) => index
+                    .exact(word)
+                    .map(|(id, name)| (id, name, 0))
+                    .into_iter()
+                    .collect(),
+                None => index.similar(word, prefix),
+            })
             .collect();
         let mut total: HashMap<&str, (u32, u32)> = HashMap::new();
         for (index, found) in indexes.iter().zip(&found) {
@@ -697,7 +908,80 @@ pub(crate) fn search(indexes: &[&TextIndex], terms: &str, weights: &[f32]) -> Ve
                     break;
                 }
             }
+
+            // ...and a phrase's words must follow each other in one field.
+            for phrase in 0..phrases {
+                if found.is_empty() {
+                    break;
+                }
+                let ids: Option<Vec<u32>> = query
+                    .iter()
+                    .filter(|(_, quoted)| *quoted == Some(phrase))
+                    .map(|(word, _)| index.exact(word).map(|(id, _)| id))
+                    .collect();
+                let Some(ids) = ids else {
+                    return Vec::new();
+                };
+                let candidates: Vec<u32> = found.iter().map(|(slot, _)| *slot).collect();
+                let kept = index.phrase(&ids, &candidates, None);
+                found.retain(|(slot, _)| kept.binary_search(slot).is_ok());
+            }
             found
+        })
+        .collect()
+}
+
+/// The slots of each index whose field at `field` holds every word of `value`, in slot order.
+/// With `exact`, the words must follow each other as a phrase; otherwise they may hold typos as a
+/// search's do, and with `prefix`, the last word matches as a prefix. A value without a word matches nothing.
+pub(crate) fn within(
+    indexes: &[&TextIndex],
+    field: usize,
+    value: &str,
+    exact: bool,
+    prefix: bool,
+) -> Vec<Vec<u32>> {
+    let query: Vec<Cow<'_, str>> = words(value).collect();
+    indexes
+        .iter()
+        .map(|index| {
+            let mut found: Option<Vec<u32>> = None;
+            for (position, word) in query.iter().enumerate() {
+                let ids: Vec<u32> = if exact {
+                    index.ids.get(word.as_ref()).copied().into_iter().collect()
+                } else {
+                    let prefix = prefix && position == query.len() - 1;
+                    index
+                        .similar(word, prefix)
+                        .into_iter()
+                        .map(|(id, _, _)| id)
+                        .collect()
+                };
+                let mut slots: Vec<u32> = ids
+                    .into_iter()
+                    .flat_map(|id| index.postings(id))
+                    .filter(|posting| posting.field as usize == field)
+                    .map(|posting| posting.slot)
+                    .collect();
+                slots.sort_unstable();
+                slots.dedup();
+                found = Some(match found {
+                    None => slots,
+                    Some(found) => found
+                        .into_iter()
+                        .filter(|slot| slots.binary_search(slot).is_ok())
+                        .collect(),
+                });
+            }
+            let found = found.unwrap_or_default();
+            if !exact {
+                return found;
+            }
+            let ids: Option<Vec<u32>> = query
+                .iter()
+                .map(|word| index.exact(word).map(|(id, _)| id))
+                .collect();
+            ids.map_or_else(Vec::new, |ids| index.phrase(&ids, &found, Some(field)))
         })
         .collect()
 }
@@ -744,6 +1028,11 @@ impl Iterator for Postings<'_> {
             count: (packed >> self.bits) as u16,
         })
     }
+}
+
+/// The positions of `wanted[at]` in what [`TextIndex::positions_of`] returns.
+fn of((flat, starts): &(Vec<u32>, Vec<u32>), at: usize) -> &[u32] {
+    &flat[starts[at] as usize..starts[at + 1] as usize]
 }
 
 /// Read a varint from the front of `bytes`, which holds a whole one.
