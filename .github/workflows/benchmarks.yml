@@ -1,0 +1,91 @@
+name: Benchmarks
+
+# Runs bench/run.sh on a GitHub-hosted runner and commits its report to BENCHMARKS.md. It runs
+# only when started from the Actions tab or with `gh workflow run benchmarks.yml`, because a full
+# run takes an hour or more.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Documents to index, at most 99000
+        default: "10000"
+      queries:
+        description: Queries per workload
+        default: "100"
+      engines:
+        description: Engines to compare
+        default: lexicon meilisearch typesense
+      workloads:
+        description: Workloads to run
+        default: text semantic
+      timeout:
+        description: Seconds an import may take before it counts as timed out
+        default: "1200"
+      publish:
+        description: Commit the report to BENCHMARKS.md
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: benchmarks
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Restore the dataset
+        id: dataset
+        uses: actions/cache@v4
+        with:
+          path: |
+            bench/data/dbpedia/documents.jsonl
+            bench/data/dbpedia/vectors.f32
+          key: dbpedia-${{ hashFiles('bench/prepare.py', 'bench/prepare.sh') }}
+
+      - name: Prepare the dataset
+        if: steps.dataset.outputs.cache-hit != 'true'
+        run: bench/prepare.sh && rm -rf bench/data/dbpedia/parquet
+
+      - name: Run the benchmarks
+        env:
+          ROWS: ${{ inputs.rows }}
+          QUERIES: ${{ inputs.queries }}
+          WORKLOADS: ${{ inputs.workloads }}
+          BENCH_TIMEOUT: ${{ inputs.timeout }}
+          BENCH_MACHINE: GitHub Actions ${{ runner.os }} runner
+          BENCH_WORK: ${{ github.workspace }}/bench/data/runs/ci
+          BENCHMARKS: ${{ github.workspace }}/BENCHMARKS.md
+          ENGINES: ${{ inputs.engines }}
+        run: |
+          sudo systemctl start docker
+          bench/run.sh $ENGINES
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmarks-${{ github.sha }}
+          path: |
+            bench/data/runs/ci/run.json
+            bench/data/runs/ci/results.jsonl
+            bench/data/runs/ci/results.md
+
+      - name: Commit BENCHMARKS.md
+        if: inputs.publish && github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add BENCHMARKS.md
+          git diff --cached --quiet && exit 0
+          git commit -m "Update benchmarks for ${GITHUB_SHA::7}"
+          git pull --rebase origin main
+          git push origin HEAD:main

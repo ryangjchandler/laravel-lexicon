@@ -17,6 +17,11 @@ include = [
     "LICENSE.md",
 ]
 
+# The benchmark suite in `bench/` is a separate crate, so its dependencies never reach the
+# published package or the applications that install it.
+[workspace]
+members = ["bench"]
+
 [dependencies]
 # Keep default features off so installing this package doesn't force Inertia or
 # MiniJinja onto every application. Enable only the features your package uses.

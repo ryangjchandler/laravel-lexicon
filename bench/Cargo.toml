@@ -1,0 +1,15 @@
+[package]
+name = "lexicon-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Runs the same search workloads against Lexicon, Meilisearch, and Typesense."
+license = "MIT"
+publish = false
+
+[dependencies]
+laravel-lexicon = { path = ".." }
+laravel-rust = { version = "0.3", default-features = false, features = ["search", "database-sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
