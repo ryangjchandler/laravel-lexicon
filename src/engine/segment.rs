@@ -7,8 +7,9 @@
 //!   everything before it. A reader skips a section whose tag it doesn't know, so a later version
 //!   can add one. The sections are the schema, the keys, the versions, the word index, and one
 //!   column of values for each filterable or sortable field.
-//! - `{id}.docs`: every document's marked fields as JSON, compressed with LZ4. A process reads it
-//!   only to build the segment again after the model's marks change, or to merge segments.
+//! - `{id}.docs`: every document's marked fields as JSON, in blocks of 1,024 compressed with LZ4.
+//!   A process reads it only to build the segment again after the model's marks change, or to
+//!   merge segments, one block at a time.
 
 use laravel::search::Index;
 use serde::{Deserialize, Serialize};
@@ -71,39 +72,59 @@ pub(crate) struct Segment {
     pub columns: Vec<Vec<Json>>,
 }
 
-impl Segment {
-    /// A segment of `entries`, built for `schema`.
-    pub(crate) fn build(entries: &[Entry], schema: &Schema) -> Self {
-        let mut text = TextIndex::new(schema.text.clone());
-        let mut columns = vec![Vec::with_capacity(entries.len()); schema.columns.len()];
-        for (slot, entry) in entries.iter().enumerate() {
-            // A deletion has no text, so the word index never holds its slot...
-            if let Some(fields) = &entry.fields {
-                text.insert(u32::try_from(slot).unwrap_or(u32::MAX), fields);
-            }
-            for (column, name) in columns.iter_mut().zip(&schema.columns) {
-                let value = entry
-                    .fields
-                    .as_ref()
-                    .and_then(|fields| fields.get(name))
-                    .cloned()
-                    .unwrap_or(Json::Null);
-                column.push(value);
-            }
-        }
-        text.sort();
+/// Builds a segment one entry at a time, so a merge needn't hold every document at once.
+pub(crate) struct Builder {
+    segment: Segment,
+}
 
+impl Builder {
+    pub(crate) fn new(schema: &Schema) -> Self {
         Self {
-            schema: schema.clone(),
-            tokenizer: TOKENIZER,
-            keys: entries.iter().map(|entry| entry.key.clone()).collect(),
-            versions: entries.iter().map(|entry| entry.version).collect(),
-            deleted: entries.iter().map(|entry| entry.fields.is_none()).collect(),
-            text,
-            columns,
+            segment: Segment {
+                schema: schema.clone(),
+                tokenizer: TOKENIZER,
+                keys: Vec::new(),
+                versions: Vec::new(),
+                deleted: Vec::new(),
+                text: TextIndex::sealed(schema.text.clone()),
+                columns: vec![Vec::new(); schema.columns.len()],
+            },
         }
     }
 
+    /// Add `entry` at the next slot.
+    pub(crate) fn push(&mut self, entry: &Entry) {
+        let segment = &mut self.segment;
+        let slot = u32::try_from(segment.keys.len()).unwrap_or(u32::MAX);
+        // A deletion has no text, so the word index never holds its slot...
+        if let Some(fields) = &entry.fields {
+            segment.text.insert(slot, fields);
+        }
+        for (column, name) in segment.columns.iter_mut().zip(&segment.schema.columns) {
+            let value = entry
+                .fields
+                .as_ref()
+                .and_then(|fields| fields.get(name))
+                .cloned()
+                .unwrap_or(Json::Null);
+            column.push(value);
+        }
+        segment.keys.push(entry.key.clone());
+        segment.versions.push(entry.version);
+        segment.deleted.push(entry.fields.is_none());
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.segment.keys.is_empty()
+    }
+
+    pub(crate) fn finish(mut self) -> Segment {
+        self.segment.text.sort();
+        self.segment
+    }
+}
+
+impl Segment {
     /// How many slots the segment holds, documents and deletions.
     pub(crate) fn len(&self) -> usize {
         self.keys.len()
@@ -238,15 +259,58 @@ impl Segment {
     }
 }
 
-/// The `.docs` file of `entries`.
-pub(crate) fn encode_docs(entries: &[Entry]) -> laravel::Result<Vec<u8>> {
-    Ok(lz4_flex::compress_prepend_size(&serde_json::to_vec(
-        entries,
-    )?))
+/// How many entries a block of a `.docs` file holds.
+const DOCS_BLOCK: usize = 1024;
+
+/// Writes a `.docs` file: blocks of up to [`DOCS_BLOCK`] entries, each a JSON array compressed
+/// with LZ4 and prefixed with its length, so a reader decodes one block at a time.
+#[derive(Default)]
+pub(crate) struct DocsWriter {
+    out: Writer,
+    block: Vec<u8>,
+    count: usize,
 }
 
-/// The entries of a `.docs` file.
-pub(crate) fn decode_docs(bytes: &[u8]) -> laravel::Result<Vec<Entry>> {
-    let json = lz4_flex::decompress_size_prepended(bytes).map_err(|_| corrupt())?;
-    Ok(serde_json::from_slice(&json)?)
+impl DocsWriter {
+    pub(crate) fn push(&mut self, entry: &Entry) -> laravel::Result<()> {
+        self.block.push(if self.count == 0 { b'[' } else { b',' });
+        serde_json::to_writer(&mut self.block, entry)?;
+        self.count += 1;
+        if self.count == DOCS_BLOCK {
+            self.end_block();
+        }
+        Ok(())
+    }
+
+    fn end_block(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.block.push(b']');
+        self.out
+            .bytes(&lz4_flex::compress_prepend_size(&self.block));
+        self.block.clear();
+        self.count = 0;
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        self.end_block();
+        self.out.0
+    }
+}
+
+/// Call `each` with every entry of a `.docs` file, in slot order.
+pub(crate) fn read_docs(
+    bytes: &[u8],
+    mut each: impl FnMut(Entry) -> laravel::Result<()>,
+) -> laravel::Result<()> {
+    let mut input = Reader::new(bytes);
+    while !input.is_empty() {
+        let json = lz4_flex::decompress_size_prepended(input.bytes()?).map_err(|_| corrupt())?;
+        let entries: Vec<Entry> = serde_json::from_slice(&json)?;
+        for entry in entries {
+            each(entry)?;
+        }
+    }
+    Ok(())
 }

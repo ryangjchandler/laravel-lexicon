@@ -87,9 +87,11 @@ pub(crate) struct TextIndex {
     postings: Vec<Vec<Posting>>,
     /// How many documents hold each word, by ID.
     frequencies: Vec<u32>,
-    /// The word IDs each slot holds, to remove the slot's postings. Empty for a decoded segment,
-    /// which never removes a document.
+    /// The word IDs each slot holds, to remove the slot's postings. Empty for a segment, which
+    /// never removes a document.
     slot_words: Vec<Vec<u32>>,
+    /// Whether the index keeps `slot_words`.
+    removable: bool,
     /// The number of words in each slot's fields: `lengths[slot * fields + field]`.
     lengths: Vec<u32>,
     total_lengths: Vec<u64>,
@@ -110,10 +112,20 @@ impl TextIndex {
             postings: Vec::new(),
             frequencies: Vec::new(),
             slot_words: Vec::new(),
+            removable: true,
             lengths: Vec::new(),
             total_lengths,
             documents: 0,
             scratch: Vec::new(),
+        }
+    }
+
+    /// An index that never removes a slot, such as a segment's, so it needn't remember each
+    /// slot's words.
+    pub(crate) fn sealed(fields: Vec<String>) -> Self {
+        Self {
+            removable: false,
+            ..Self::new(fields)
         }
     }
 
@@ -163,9 +175,11 @@ impl TextIndex {
     pub(crate) fn insert(&mut self, slot: u32, values: &Map<String, Json>) {
         let width = self.fields.len();
         let index = slot as usize;
-        if self.slot_words.len() <= index {
-            self.slot_words.resize_with(index + 1, Vec::new);
+        if self.lengths.len() < (index + 1) * width {
             self.lengths.resize((index + 1) * width, 0);
+        }
+        if self.removable && self.slot_words.len() <= index {
+            self.slot_words.resize_with(index + 1, Vec::new);
         }
 
         let mut occurrences = std::mem::take(&mut self.scratch);
@@ -211,7 +225,9 @@ impl TextIndex {
             }
             start = end;
         }
-        self.slot_words[index] = held;
+        if self.removable {
+            self.slot_words[index] = held;
+        }
         self.documents += 1;
         self.scratch = occurrences;
     }
@@ -350,7 +366,7 @@ impl TextIndex {
     /// Read an index that [`encode`](Self::encode) wrote for `fields`.
     pub(crate) fn decode(fields: Vec<String>, input: &mut Reader<'_>) -> laravel::Result<Self> {
         let width = fields.len();
-        let mut index = Self::new(fields);
+        let mut index = Self::sealed(fields);
         index.documents = input.u32()?;
         let words = input.count()?;
         index.names.reserve(words);

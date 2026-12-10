@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry as Slot;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use laravel::search::{Filter, Index, Operator, Ranking, Search, Sort};
@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use ulid::Ulid;
 
-use super::codec::corrupt;
 use super::segment::{Schema, Segment};
 use super::text::{self, TextIndex};
 
@@ -274,30 +273,24 @@ impl Collection {
         self.memtable.iter().flatten().cloned().collect()
     }
 
-    /// Every key's newest copy, from `docs`, each segment's entries in slot order, and from the
-    /// memtable, leaving out deletions older than `forget_before`, which no late write can still
-    /// be racing. A merge of every segment writes them.
-    pub(crate) fn merged(
-        &self,
-        docs: &[Vec<Entry>],
-        forget_before: Ulid,
-    ) -> laravel::Result<Vec<Entry>> {
-        let mut entries = Vec::with_capacity(self.latest.len());
-        for location in self.latest.values() {
-            let entry = if location.source == MEMTABLE {
-                self.memtable[location.slot as usize].as_ref()
-            } else {
-                docs.get(location.source as usize)
-                    .and_then(|docs| docs.get(location.slot as usize))
-            }
-            .ok_or_else(corrupt)?;
-            if entry.fields.is_none() && entry.version < forget_before {
-                continue;
-            }
-            entries.push(entry.clone());
-        }
+    /// Whether each slot of each segment holds its key's newest copy, which a merge of every
+    /// segment keeps.
+    pub(crate) fn live(&self) -> Vec<Vec<bool>> {
+        self.live.clone()
+    }
 
-        Ok(entries)
+    /// Move the memtable entries of `from` that writes at `versions` made into this collection,
+    /// with its flush. A process that loads a newer manifest carries over the writes that it
+    /// doesn't cover, rather than keeping each write's change or reading it again.
+    pub(crate) fn carry(&mut self, from: Self, versions: &HashSet<Ulid>) {
+        if let Some(flushed) = from.flushed {
+            self.flush(flushed);
+        }
+        for entry in from.memtable.into_iter().flatten() {
+            if versions.contains(&entry.version) {
+                self.put(entry);
+            }
+        }
     }
 
     /// Whether a search can run under a shared lock: it has no terms, or the memtable's words

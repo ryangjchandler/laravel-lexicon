@@ -381,6 +381,21 @@ async fn compaction_writes_segments_that_another_process_loads() -> laravel::Res
 }
 
 #[laravel::test]
+async fn a_large_write_compacts_before_the_log_fills() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage).create();
+    let body = "broth ".repeat(800_000);
+    app.scope(async || post("Pho", &body, "soup", 1).await)
+        .await?;
+
+    // One log file is far from `LEXICON_COMPACT_AFTER`, but it holds 4 MiB...
+    app.tick("lexicon-refresh").await?;
+    assert_eq!(manifest(&storage)["segments"].as_array().unwrap().len(), 1);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn compaction_merges_segments_once_there_are_ten() -> laravel::Result<()> {
     let storage = Storage::new();
     let app = configure(&storage)
@@ -499,6 +514,41 @@ async fn compactors_without_a_shared_lock_lose_no_writes() -> laravel::Result<()
     ids.sort_unstable();
 
     assert_eq!(fresh_search(&storage, "soup").await?, ids);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_process_keeps_its_writes_when_another_compacts() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let server = configure(&storage).create();
+    let worker = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "1")
+        .create();
+    let soup = |id: i64| async move {
+        create!(Post {
+            id,
+            title: "Soup",
+            body: "",
+            category: "soup",
+            views: 1,
+            published: true,
+        })
+        .await
+        .map(|_| ())
+    };
+    server.scope(async || soup(1).await).await?;
+    worker.scope(async || soup(2).await).await?;
+    worker.tick("lexicon-refresh").await?;
+    // The worker's segment holds both writes, but not this one...
+    server.scope(async || soup(3).await).await?;
+
+    server.tick("lexicon-refresh").await?;
+    let mut keys = server
+        .scope(async || Post::search("soup").keys().await)
+        .await?;
+    keys.sort_unstable();
+    assert_eq!(keys, [1, 2, 3]);
 
     Ok(())
 }
