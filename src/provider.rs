@@ -1,5 +1,8 @@
+use laravel::config::app::Environment;
+use laravel::config::filesystems::{DiskConfig, Filesystems};
+use laravel::config::search::Search;
 use laravel::config::{Config, Env};
-use laravel::container::{Inject, Registrar};
+use laravel::container::{Container, Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::LexiconConfig;
@@ -40,6 +43,41 @@ impl ServiceProvider for LexiconServiceProvider {
         app.ticks()
             .every(refresh_every, refresh)
             .name("lexicon-refresh");
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        let config = app.config();
+        let lexicon = config.section::<LexiconConfig>();
+        let env = &config.app.env;
+        if !config
+            .section::<Search>()
+            .engine
+            .driver()
+            .eq_ignore_ascii_case("lexicon")
+            || matches!(env, Environment::Local | Environment::Testing)
+            || lexicon.allow_local_disk
+            || !is_local(config.section::<Filesystems>(), &lexicon.disk)
+        {
+            return Ok(());
+        }
+
+        Err(laravel::Error::msg(format!(
+            "Lexicon keeps its indexes on the `{disk}` disk, which stores files on this server, so a deploy \
+             to a fresh container, such as on Laravel Cloud, loses every index. Set `LEXICON_DISK` to an \
+             object storage disk such as `s3`, or set `LEXICON_ALLOW_LOCAL_DISK=true` if this `{env}` \
+             environment runs on one long-lived server",
+            disk = lexicon.disk,
+            env = env.as_str(),
+        )))
+    }
+}
+
+/// Whether the disk `name` writes to a directory on the server.
+fn is_local(filesystems: &Filesystems, name: &str) -> bool {
+    match filesystems.disks.get(name) {
+        Some(DiskConfig::Local(_)) => true,
+        Some(DiskConfig::ReadThrough(disk)) => is_local(filesystems, &disk.primary),
+        _ => false,
     }
 }
 

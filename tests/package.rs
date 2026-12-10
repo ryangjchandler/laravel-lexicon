@@ -628,3 +628,42 @@ async fn bulk_syncs_index_many_rows_at_once() -> laravel::Result<()> {
 
     Ok(())
 }
+
+/// Boot an application in production that searches with Lexicon on a local disk, with `envs`.
+async fn boot_in_production(storage: &Storage, envs: &[(&str, &str)]) -> laravel::Result<()> {
+    let root = storage.0.clone();
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "production"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SEARCH_ENGINE", "lexicon"),
+            ("LEXICON_DISK", "lexicon"),
+        ])
+        .with_envs(envs.iter().copied())
+        .with_config(move |config, _| {
+            config
+                .section_mut::<Filesystems>()
+                .add_disk("lexicon", LocalDisk::new(root));
+        })
+        .with_providers(|providers| {
+            providers.add(LexiconServiceProvider);
+        })
+        .create()
+        .boot()
+        .await
+}
+
+#[laravel::test]
+async fn production_refuses_a_local_disk_unless_allowed() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let refused = boot_in_production(&storage, &[]).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("LEXICON_ALLOW_LOCAL_DISK"),
+        "{refused}"
+    );
+
+    boot_in_production(&storage, &[("LEXICON_ALLOW_LOCAL_DISK", "true")]).await?;
+    // An application that installs Lexicon but searches with another engine boots...
+    boot_in_production(&storage, &[("SEARCH_ENGINE", "database")]).await
+}

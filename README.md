@@ -79,6 +79,7 @@ Lexicon runs every search in your application and checks each segment against yo
 | `LEXICON_PATH` | `lexicon` | The directory on the disk that holds the indexes, one directory each. |
 | `LEXICON_REFRESH_EVERY` | `1` | How often, in seconds, each server and queue worker reads other processes' writes. On S3, each refresh lists each loaded index's directories. |
 | `LEXICON_COMPACT_AFTER` | `100` | How many log files an index collects before Lexicon compacts them into a segment. |
+| `LEXICON_ALLOW_LOCAL_DISK` | `false` | Whether Lexicon may boot with a local disk outside the `local` and `testing` environments. See [Running in production](#running-in-production). |
 
 `SEARCH_PREFIX` prefixes Lexicon's index directories as it does every engine's index names.
 
@@ -90,6 +91,26 @@ Application::configure()
         config.section_mut::<laravel_lexicon::LexiconConfig>().disk = "s3".into();
     })
 ```
+
+## Running in production
+
+**Keep the indexes on object storage.** A container's disk is reset on every deploy, as on Laravel Cloud, so an index on a local disk is lost each time. When `SEARCH_ENGINE=lexicon` and `APP_ENV` is anything but `local` or `testing`, Lexicon refuses to boot if `LEXICON_DISK` stores files on the server. Point it at an S3 disk, or at a Laravel Cloud bucket by the disk name you gave the bucket:
+
+```ini
+LEXICON_DISK=s3
+```
+
+If your application runs on one long-lived server whose disk survives deploys, set `LEXICON_ALLOW_LOCAL_DISK=true` instead.
+
+**Sync from queued jobs.** Set `SEARCH_QUEUE=true` so that model writes sync the index from a queued job:
+
+```ini
+SEARCH_QUEUE=true
+```
+
+A sync during the request runs after the database write. If the process stops between the two, for example when a deploy replaces it, or the disk fails that one write, Laravel reports the error but doesn't retry, and the index misses that row until the next `search:import`. A queued job retries until the write reaches the disk. Nothing else is at risk in a deploy: a write reaches the disk before Lexicon applies it to memory, so a process that stops has nothing left to save, and the new process loads every write from the disk.
+
+**Use a shared cache store**, such as `database` or `redis`, so that one process at a time compacts an index. Queued syncs need one already.
 
 ## Limits
 

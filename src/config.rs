@@ -19,7 +19,14 @@ pub struct LexiconConfig {
     #[env("LEXICON_REFRESH_EVERY", seconds, default = 1)]
     pub refresh_every: ExactDuration,
 
-    /// How many write files an index collects before Lexicon compacts them into a snapshot.
+    /// How many log files an index collects before Lexicon compacts them into a segment.
     #[env("LEXICON_COMPACT_AFTER", default = 100)]
     pub compact_after: usize,
+
+    /// Whether Lexicon may keep its indexes on a local disk outside the `local` and `testing`
+    /// environments. A local disk suits one long-lived server, but a container's disk, such as
+    /// on Laravel Cloud, is reset on every deploy, so Lexicon refuses to boot on one unless this
+    /// is set.
+    #[env("LEXICON_ALLOW_LOCAL_DISK", default = false)]
+    pub allow_local_disk: bool,
 }
