@@ -1,4 +1,4 @@
-# laravel-lexicon
+# Lexicon for Laravel Rust
 
 An embedded search engine for Laravel Rust, backed by object storage.
 
