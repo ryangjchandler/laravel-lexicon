@@ -4,12 +4,13 @@ use laravel::time::ExactDuration;
 /// The package's configuration, read from environment variables.
 ///
 /// Applications can override any field in their `with_config` callback:
-/// `config.section_mut::<LexiconConfig>().disk = "s3".into();`
+/// `config.section_mut::<LexiconConfig>().disk = Some("s3".into());`
 #[derive(Debug, Clone, Section)]
 pub struct LexiconConfig {
-    /// The storage disk that holds every index, such as `local` or `s3`.
-    #[env("LEXICON_DISK", default = "local")]
-    pub disk: String,
+    /// The storage disk that holds every index, such as `s3`, or `None` for the application's
+    /// default disk, which `FILESYSTEM_DISK` or Laravel Cloud's default bucket chooses.
+    #[env("LEXICON_DISK")]
+    pub disk: Option<String>,
 
     /// The directory on the disk that holds the indexes, one directory each.
     #[env("LEXICON_PATH", default = "lexicon")]

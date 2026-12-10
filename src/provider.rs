@@ -49,6 +49,8 @@ impl ServiceProvider for LexiconServiceProvider {
         let config = app.config();
         let lexicon = config.section::<LexiconConfig>();
         let env = &config.app.env;
+        let filesystems = config.section::<Filesystems>();
+        let disk = lexicon.disk.as_deref().unwrap_or(&filesystems.default);
         if !config
             .section::<Search>()
             .engine
@@ -56,7 +58,7 @@ impl ServiceProvider for LexiconServiceProvider {
             .eq_ignore_ascii_case("lexicon")
             || matches!(env, Environment::Local | Environment::Testing)
             || lexicon.allow_local_disk
-            || !is_local(config.section::<Filesystems>(), &lexicon.disk)
+            || !is_local(filesystems, disk)
         {
             return Ok(());
         }
@@ -66,7 +68,6 @@ impl ServiceProvider for LexiconServiceProvider {
              to a fresh container, such as on Laravel Cloud, loses every index. Set `LEXICON_DISK` to an \
              object storage disk such as `s3`, or set `LEXICON_ALLOW_LOCAL_DISK=true` if this `{env}` \
              environment runs on one long-lived server",
-            disk = lexicon.disk,
             env = env.as_str(),
         )))
     }

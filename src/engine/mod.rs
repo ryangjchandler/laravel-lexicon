@@ -161,7 +161,10 @@ impl Lexicon {
     }
 
     fn disk(&self) -> laravel::Result<Disk> {
-        storage::disk(&self.config.disk)
+        match &self.config.disk {
+            Some(name) => storage::disk(name),
+            None => storage::default_disk(),
+        }
     }
 
     fn dir(&self, name: &str) -> String {

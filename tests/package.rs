@@ -5,7 +5,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::model::{create, model, update};
 use laravel::search::{self, Searchable};
 use laravel::testing::prelude::*;
-use laravel_lexicon::LexiconServiceProvider;
+use laravel_lexicon::{LexiconConfig, LexiconServiceProvider};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
@@ -625,6 +625,25 @@ async fn bulk_syncs_index_many_rows_at_once() -> laravel::Result<()> {
     })
     .await?;
     assert_eq!(storage.files("lexicon/posts/log").len(), 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn without_a_disk_lexicon_uses_the_default_disk() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage)
+        .with_config(|config, _| {
+            config.section_mut::<Filesystems>().default = "lexicon".into();
+            config.section_mut::<LexiconConfig>().disk = None;
+        })
+        .create();
+    let tart = app
+        .scope(async || post("Tart", "Lemon.", "dessert", 1).await)
+        .await?;
+
+    assert_eq!(storage.files("lexicon/posts/log").len(), 1);
+    assert_eq!(fresh_search(&storage, "tart").await?, [tart.id]);
 
     Ok(())
 }

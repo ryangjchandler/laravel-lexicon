@@ -75,7 +75,7 @@ Lexicon runs every search in your application and checks each segment against yo
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `LEXICON_DISK` | `local` | The [storage disk](https://laravel.com/rust/docs/filesystem) that holds the indexes. Use a shared disk, such as `s3`, when you run more than one server. |
+| `LEXICON_DISK` | Your default disk | The [storage disk](https://laravel.com/rust/docs/filesystem) that holds the indexes. Without it, Lexicon uses your application's default disk, which `FILESYSTEM_DISK` or Laravel Cloud's default bucket chooses. Use a shared disk, such as `s3`, when you run more than one server. |
 | `LEXICON_PATH` | `lexicon` | The directory on the disk that holds the indexes, one directory each. |
 | `LEXICON_REFRESH_EVERY` | `1` | How often, in seconds, each server and queue worker reads other processes' writes. On S3, each refresh lists each loaded index's directories. |
 | `LEXICON_COMPACT_AFTER` | `100` | How many log files an index collects before Lexicon compacts them into a segment. |
@@ -88,13 +88,13 @@ You can also override the configuration in `src/app.rs`:
 ```rust
 Application::configure()
     .with_config(|config, _| {
-        config.section_mut::<laravel_lexicon::LexiconConfig>().disk = "s3".into();
+        config.section_mut::<laravel_lexicon::LexiconConfig>().disk = Some("s3".into());
     })
 ```
 
 ## Running in production
 
-**Keep the indexes on object storage.** A container's disk is reset on every deploy, as on Laravel Cloud, so an index on a local disk is lost each time. When `SEARCH_ENGINE=lexicon` and `APP_ENV` is anything but `local` or `testing`, Lexicon refuses to boot if `LEXICON_DISK` stores files on the server. Point it at an S3 disk, or at a Laravel Cloud bucket by the disk name you gave the bucket:
+**Keep the indexes on object storage.** A container's disk is reset on every deploy, as on Laravel Cloud, so an index on a local disk is lost each time. When `SEARCH_ENGINE=lexicon` and `APP_ENV` is anything but `local` or `testing`, Lexicon refuses to boot if its disk stores files on the server. On Laravel Cloud, attach a bucket and make it your default disk, and Lexicon uses it with no setting. Anywhere else, set `FILESYSTEM_DISK`, or give Lexicon its own disk:
 
 ```ini
 LEXICON_DISK=s3
