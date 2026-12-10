@@ -1,5 +1,5 @@
 //! One index's documents in memory: the segments it loaded, a memtable of the writes since, and
-//! the search that runs over both.
+//! the text, semantic, and hybrid searches that run over both.
 //!
 //! Every write carries a version, a ULID, and each key resolves to its newest copy, wherever it
 //! is. A write that arrives late, such as one another process stored a moment before this one,
@@ -18,12 +18,23 @@ use ulid::Ulid;
 use super::column::Value;
 use super::segment::{Schema, Segment};
 use super::text::{self, FxHasher, TextIndex};
+use super::vector::{Embedding, RESCORE};
 
 /// How many results a search returns without `limit`, as the framework's engines do.
 const DEFAULT_LIMIT: u64 = 1000;
 
 /// The source number of the memtable, after every segment's.
 const MEMTABLE: u32 = u32::MAX;
+
+/// A document's source and slot, and its score.
+type Scored = (u32, u32, f32);
+
+/// A segment document's sign-bit distance from a query, its source, its row, and its slot.
+type Candidate = (u32, u32, u32, u32);
+
+/// Damps the reciprocal rank fusion of a hybrid search, as the framework's engines do, so the
+/// first few ranks don't outweigh the rest.
+const RANK_CONSTANT: f64 = 60.0;
 
 /// A document as Lexicon stores it: its key, its marked fields, and the version that wrote it.
 /// A deleted document keeps its version without fields, so an older write can't bring it back.
@@ -33,6 +44,9 @@ pub(crate) struct Entry {
     pub key: Json,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Map<String, Json>>,
+    /// The document's embedding, for a model with embeddings whose text isn't blank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Embedding>,
 }
 
 /// A change to an index, as one write stores it.
@@ -42,6 +56,9 @@ pub(crate) enum Change {
     /// Add or replace these documents.
     Upsert {
         documents: Vec<(Json, Map<String, Json>)>,
+        /// Each document's embedding, or empty when none has one. Lexicon 0.1 ignores it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        embeddings: Vec<Option<Embedding>>,
     },
     /// Remove the documents with these keys.
     Delete { keys: Vec<Json> },
@@ -203,12 +220,16 @@ impl Collection {
     /// Apply `change`, written at `version`.
     pub(crate) fn apply(&mut self, version: Ulid, change: &Change) {
         match change {
-            Change::Upsert { documents } => {
-                for (key, fields) in documents {
+            Change::Upsert {
+                documents,
+                embeddings,
+            } => {
+                for (position, (key, fields)) in documents.iter().enumerate() {
                     self.put(Entry {
                         version,
                         key: key.clone(),
                         fields: Some(fields.clone()),
+                        embedding: embeddings.get(position).cloned().flatten(),
                     });
                 }
             }
@@ -218,6 +239,7 @@ impl Collection {
                         version,
                         key: key.clone(),
                         fields: None,
+                        embedding: None,
                     });
                 }
             }
@@ -331,13 +353,14 @@ impl Collection {
         self.text.sort();
     }
 
-    /// The keys of the documents that match `search`, in order, with the total that match and a
-    /// response that lists each hit's score. Call [`prepare`](Self::prepare) first.
+    /// The keys of the documents that match `search` as `plan` says, in order, with the total
+    /// that match and a response that lists each hit's score. Call [`prepare`](Self::prepare)
+    /// first.
     pub(crate) fn search(
         &self,
         index: &Index,
         search: &Search,
-        weights: &[f32],
+        plan: &Plan,
     ) -> (Vec<Json>, u64, Json) {
         let locate = |name: &str| {
             if name == index.key {
@@ -357,17 +380,26 @@ impl Collection {
             .collect();
         let sorts: Vec<Field> = search.sort.iter().map(|sort| locate(&sort.field)).collect();
 
-        // A document that's alive, or `None`...
-        let document = |source: u32, slot: u32| -> Option<Doc<'_>> {
-            if source == MEMTABLE {
+        // A document that's alive and passes the filters, or `None`...
+        let admit = |source: u32, slot: u32| -> Option<Doc<'_>> {
+            let document = if source == MEMTABLE {
                 let entry = self.memtable.get(slot as usize)?.as_ref()?;
-                Some(Doc::Memtable(&entry.key, entry.fields.as_ref()?))
+                Doc::Memtable(&entry.key, entry.fields.as_ref()?)
             } else {
                 let segment = &self.segments[source as usize];
                 let slot = slot as usize;
                 (self.live[source as usize][slot] && !segment.deleted[slot])
-                    .then_some(Doc::Segment(segment, slot))
-            }
+                    .then_some(Doc::Segment(segment, slot))?
+            };
+            filters
+                .iter()
+                .all(|(filter, field)| passes(filter, document.value(*field, &self.schema)))
+                .then_some(document)
+        };
+        let key = |source: u32, slot: u32| {
+            admit(source, slot).map_or(Value::Null, |document| {
+                document.value(Field::Key, &self.schema)
+            })
         };
 
         let offset = usize::try_from(search.offset).unwrap_or(usize::MAX);
@@ -381,22 +413,19 @@ impl Collection {
         let mut best: BinaryHeap<Hit<'_>> = BinaryHeap::with_capacity(end.min(4096) + 1);
         let mut scratch: Vec<Value<'_>> = Vec::with_capacity(sorts.len());
         let mut consider = |source: u32, slot: u32, score: f32| {
-            let Some(document) = document(source, slot) else {
+            let Some(document) = admit(source, slot) else {
                 return;
             };
-            let value = |field| document.value(field, &self.schema);
-            if !filters
-                .iter()
-                .all(|(filter, field)| passes(filter, value(*field)))
-            {
-                return;
-            }
             total += 1;
             if end == 0 {
                 return;
             }
             scratch.clear();
-            scratch.extend(sorts.iter().map(|field| value(*field)));
+            scratch.extend(
+                sorts
+                    .iter()
+                    .map(|field| document.value(*field, &self.schema)),
+            );
             let hit = Hit {
                 key: document.value(Field::Key, &self.schema),
                 score,
@@ -415,34 +444,86 @@ impl Collection {
             }
         };
 
-        if search.terms.trim().is_empty() {
-            for (source, segment) in self.segments.iter().enumerate() {
-                for slot in 0..segment.len() {
-                    consider(source as u32, slot as u32, 0.0);
+        // Documents that match but that a semantic search doesn't score...
+        let mut unscored = 0;
+        match plan {
+            Plan::Text(_) if search.terms.trim().is_empty() => {
+                for (source, segment) in self.segments.iter().enumerate() {
+                    for slot in 0..segment.len() {
+                        consider(source as u32, slot as u32, 0.0);
+                    }
+                }
+                for slot in 0..self.memtable.len() {
+                    consider(MEMTABLE, slot as u32, 0.0);
                 }
             }
-            for slot in 0..self.memtable.len() {
-                consider(MEMTABLE, slot as u32, 0.0);
-            }
-        } else {
-            let indexes: Vec<&TextIndex> = self
-                .segments
-                .iter()
-                .map(|segment| &segment.text)
-                .chain([&self.text])
-                .collect();
-            let found = text::search(&indexes, &search.terms, weights);
-            for (position, hits) in found.into_iter().enumerate() {
-                let source = if position == self.segments.len() {
-                    MEMTABLE
-                } else {
-                    position as u32
-                };
-                for (slot, score) in hits {
+            Plan::Text(weights) => {
+                for (source, slot, score) in self.text_hits(&search.terms, weights) {
                     consider(source, slot, score);
                 }
             }
+            Plan::Semantic {
+                query,
+                min_similarity,
+            } => {
+                let admitted = |source, slot| admit(source, slot).is_some();
+                let (scored, rest) = self.semantic(query, *min_similarity, end, admitted, key);
+                for (source, slot, similarity) in scored {
+                    consider(source, slot, similarity);
+                }
+                unscored = rest.len() as u64;
+            }
+            Plan::Hybrid {
+                weights,
+                query,
+                min_similarity,
+                text_weight,
+                semantic_weight,
+            } => {
+                // Rank the text matches and the semantic matches under the same filters, then
+                // fuse every one of them by weighted reciprocal rank...
+                let mut text: Vec<Scored> = self
+                    .text_hits(&search.terms, weights)
+                    .into_iter()
+                    .filter(|(source, slot, _)| admit(*source, *slot).is_some())
+                    .collect();
+                text.sort_by(|left, right| {
+                    right
+                        .2
+                        .total_cmp(&left.2)
+                        .then_with(|| key(right.0, right.1).cmp(key(left.0, left.1)))
+                });
+                let admitted = |source, slot| admit(source, slot).is_some();
+                let (scored, mut rest) = self.semantic(query, *min_similarity, end, admitted, key);
+                rest.sort_unstable();
+                let mut fused: HashMap<(u32, u32), f64> = HashMap::new();
+                let ranked = |ranking: &mut dyn Iterator<Item = (u32, u32)>,
+                              weight: f64,
+                              fused: &mut HashMap<(u32, u32), f64>| {
+                    for (rank, document) in ranking.enumerate() {
+                        *fused.entry(document).or_default() +=
+                            weight / (RANK_CONSTANT + rank as f64 + 1.0);
+                    }
+                };
+                ranked(
+                    &mut text.iter().map(|(source, slot, _)| (*source, *slot)),
+                    *text_weight,
+                    &mut fused,
+                );
+                ranked(
+                    &mut scored
+                        .iter()
+                        .map(|(source, slot, _)| (*source, *slot))
+                        .chain(rest.iter().map(|(_, source, _, slot)| (*source, *slot))),
+                    *semantic_weight,
+                    &mut fused,
+                );
+                for ((source, slot), score) in fused {
+                    consider(source, slot, score as f32);
+                }
+            }
         }
+        total += unscored;
 
         let found = best.into_sorted_vec();
         let page = found.get(offset..).unwrap_or_default();
@@ -456,6 +537,122 @@ impl Collection {
         });
 
         (keys, total, raw)
+    }
+
+    /// Each source and slot whose text matches `terms`, with its BM25 score.
+    fn text_hits(&self, terms: &str, weights: &[f32]) -> Vec<Scored> {
+        let indexes: Vec<&TextIndex> = self
+            .segments
+            .iter()
+            .map(|segment| &segment.text)
+            .chain([&self.text])
+            .collect();
+        text::search(&indexes, terms, weights)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(position, hits)| {
+                let source = if position == self.segments.len() {
+                    MEMTABLE
+                } else {
+                    position as u32
+                };
+                hits.into_iter()
+                    .map(move |(slot, score)| (source, slot, score))
+            })
+            .collect()
+    }
+
+    /// The documents with an embedding that `admitted` lets through, nearest to `query` first.
+    ///
+    /// Without `min_similarity`, it compares every segment document's sign bits with the query's
+    /// and scores the nearest [`RESCORE`], or twice `end` when that's more, by their codes. It
+    /// returns those with their cosine similarity, best first and then the newest key, and the
+    /// rest unordered; sorting them ranks them by sign bits. With `min_similarity`, it scores
+    /// every document, so the cutoff and the total are exact, and returns only those at the
+    /// cutoff or above.
+    fn semantic<'a>(
+        &'a self,
+        query: &Embedding,
+        min_similarity: Option<f32>,
+        end: usize,
+        admitted: impl Fn(u32, u32) -> bool,
+        key: impl Fn(u32, u32) -> Value<'a>,
+    ) -> (Vec<Scored>, Vec<Candidate>) {
+        let bits = query.bits();
+        let mut scored = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (source, segment) in self.segments.iter().enumerate() {
+            let vectors = &segment.vectors;
+            if vectors.dimensions() != query.dimensions() {
+                continue;
+            }
+            let source = source as u32;
+            let (distances, similarities) = if min_similarity.is_none() {
+                (vectors.distances(&bits), Vec::new())
+            } else {
+                (Vec::new(), vectors.similarities(query))
+            };
+            for row in 0..vectors.len() {
+                let slot = vectors.slot(row);
+                if !admitted(source, slot) {
+                    continue;
+                }
+                match min_similarity {
+                    Some(least) => {
+                        let similarity = similarities.get(row).copied().unwrap_or(f32::MIN);
+                        if similarity >= least {
+                            scored.push((source, slot, similarity));
+                        }
+                    }
+                    None => candidates.push((
+                        distances.get(row).copied().unwrap_or(u32::MAX),
+                        source,
+                        row as u32,
+                        slot,
+                    )),
+                }
+            }
+        }
+        // The memtable is small, so its documents are always scored...
+        for (slot, entry) in self.memtable.iter().enumerate() {
+            let Some(Entry {
+                embedding: Some(embedding),
+                ..
+            }) = entry
+            else {
+                continue;
+            };
+            let slot = slot as u32;
+            if embedding.dimensions() != query.dimensions() || !admitted(MEMTABLE, slot) {
+                continue;
+            }
+            let similarity = query.similarity(embedding);
+            if min_similarity.is_none_or(|least| similarity >= least) {
+                scored.push((MEMTABLE, slot, similarity));
+            }
+        }
+
+        let budget = RESCORE.max(end.saturating_mul(2));
+        let rest = if candidates.len() > budget {
+            candidates.select_nth_unstable(budget);
+            candidates.split_off(budget)
+        } else {
+            Vec::new()
+        };
+        for (_, source, row, slot) in candidates {
+            let similarity = self.segments[source as usize]
+                .vectors
+                .similarity(row as usize, query);
+            scored.push((source, slot, similarity));
+        }
+        scored.sort_by(|left, right| {
+            right
+                .2
+                .total_cmp(&left.2)
+                .then_with(|| key(right.0, right.1).cmp(key(left.0, left.1)))
+        });
+
+        (scored, rest)
     }
 }
 
@@ -501,37 +698,90 @@ impl Ord for Hit<'_> {
     }
 }
 
-/// The weights of the fields that a search of `index` matches as text, in the order of
-/// [`Schema::of`], after checking that Lexicon can run it.
-pub(crate) fn weights(index: &Index, search: &Search) -> laravel::Result<Vec<f32>> {
-    if !matches!(search.ranking, Ranking::Text) {
-        return Err(laravel::Error::msg(format!(
-            "Lexicon doesn't run semantic or hybrid searches yet, so a search of `{}` can't call `semantic` or \
-             `hybrid`; search by text, or set `SEARCH_ENGINE` to an engine that compares meanings",
-            index.model
-        )));
-    }
+/// How a search ranks its matches, checked against what Lexicon can run.
+pub(crate) enum Plan {
+    /// By the text fields' BM25 scores, with each field's weight in the order of
+    /// [`Schema::of`].
+    Text(Vec<f32>),
+    /// By the cosine similarity of each document's embedding to the terms'.
+    Semantic {
+        query: Embedding,
+        min_similarity: Option<f32>,
+    },
+    /// By both, fused by weighted reciprocal rank.
+    Hybrid {
+        weights: Vec<f32>,
+        query: Embedding,
+        min_similarity: Option<f32>,
+        text_weight: f64,
+        semantic_weight: f64,
+    },
+}
+
+/// How a search of `index` ranks, after checking that Lexicon can run it.
+pub(crate) fn plan(index: &Index, search: &Search) -> laravel::Result<Plan> {
+    let model = index.model;
     if let Some(option) = search.options.keys().next() {
         return Err(laravel::Error::msg(format!(
-            "Lexicon takes no engine options, so a search of `{}` can't pass `{option}` to `options`; use \
-             `filter`, `order_by`, and `limit` instead",
-            index.model
+            "Lexicon takes no engine options, so a search of `{model}` can't pass `{option}` to `options`; use \
+             `filter`, `order_by`, and `limit` instead"
         )));
     }
-    let weights: Vec<f32> = index
-        .fields
-        .iter()
-        .filter(|field| field.text.is_some())
-        .map(|field| field.weight.max(1) as f32)
-        .collect();
-    if weights.is_empty() {
-        return Err(laravel::Error::msg(format!(
-            "`{}` has no field that a search matches as text; mark one with `#[search]`",
-            index.model
-        )));
-    }
+    let weights = || {
+        let weights: Vec<f32> = index
+            .fields
+            .iter()
+            .filter(|field| field.text.is_some())
+            .map(|field| field.weight.max(1) as f32)
+            .collect();
+        if weights.is_empty() {
+            return Err(laravel::Error::msg(format!(
+                "`{model}` has no field that a search matches as text; mark one with `#[search]`"
+            )));
+        }
+        Ok(weights)
+    };
+    let meaning = |vector: &Option<laravel::db::Vector>| {
+        let Some(vector) = vector else {
+            return Err(laravel::Error::msg(format!(
+                "a semantic or hybrid search of `{model}` on Lexicon needs embeddings; declare them with \
+                 `#[model(searchable(embedding(dimensions = 1536)))]` and register an embedder with \
+                 `app.search().embed_with(..)`"
+            )));
+        };
+        Embedding::of(vector).ok_or_else(|| {
+            laravel::Error::msg(format!(
+                "the embedder returned an embedding of zeros for a search of `{model}`, which has no meaning \
+                 to compare"
+            ))
+        })
+    };
 
-    Ok(weights)
+    match &search.ranking {
+        Ranking::Text => Ok(Plan::Text(weights()?)),
+        Ranking::Semantic {
+            vector,
+            min_similarity,
+        } => Ok(Plan::Semantic {
+            query: meaning(vector)?,
+            min_similarity: min_similarity.map(|least| least as f32),
+        }),
+        Ranking::Hybrid {
+            vector,
+            min_similarity,
+            text_weight,
+            semantic_weight,
+        } => Ok(Plan::Hybrid {
+            weights: weights()?,
+            query: meaning(vector)?,
+            min_similarity: min_similarity.map(|least| least as f32),
+            text_weight: *text_weight,
+            semantic_weight: *semantic_weight,
+        }),
+        _ => Err(laravel::Error::msg(format!(
+            "a search of `{model}` ranks in a way this version of Lexicon doesn't know; upgrade Lexicon"
+        ))),
+    }
 }
 
 fn passes(filter: &Filter, value: Value<'_>) -> bool {

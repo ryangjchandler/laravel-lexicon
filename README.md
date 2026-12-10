@@ -2,7 +2,7 @@
 
 An embedded search engine for Laravel Rust, backed by object storage.
 
-Lexicon is an engine for Laravel's [search](https://laravel.com/rust/docs/search) that runs inside your application. It answers searches from memory and stores the index on one of your storage disks, so every server, queue worker, and new deploy shares it. There's no search service to run.
+Lexicon is an engine for Laravel's [search](https://laravel.com/rust/docs/search) that runs inside your application, for both full-text and semantic search. It answers searches from memory and stores the index on one of your storage disks, so every server, queue worker, and new deploy shares it. There's no search service to run.
 
 Your models and queries stay the same as with any other engine:
 
@@ -52,6 +52,24 @@ Lexicon also does a few things hosted engines like Turbopuffer don't:
 - Page totals are exact, however deep you paginate.
 - Filters work on the primary key with every operator.
 
+## Semantic search
+
+Declare your model's embeddings and register an embedder, as [Laravel's search guide](https://laravel.com/rust/docs/search#embedding-your-models) describes, then run `search:import` to embed your existing rows. `semantic()` and `hybrid()` then work as on any engine:
+
+```rust
+let posts = Post::search("pasta recipes")
+    .semantic()
+    .filter(Post::published.eq(true))
+    .paginate(15)
+    .await?;
+```
+
+Lexicon compares every document's embedding rather than an approximate index, so filters, `min_similarity`, and page totals are exact. Without `min_similarity`, every document with an embedding ranks, most similar first. A hybrid search fuses every text match and every semantic match by weighted reciprocal rank. Changing your model's dimensions never needs `search:delete-index`; run `search:import` to embed the rows again.
+
+Lexicon stores each embedding in about 1.7 KB at 1,536 dimensions, or about 170 MB per 100,000 rows. On 99,000 OpenAI `text-embedding-3-small` embeddings, a semantic search takes about 5 ms, one with `min_similarity` about 20 ms, and a hybrid search about 17 ms.
+
+When you add embeddings to a model, upgrade Lexicon on every process first: Lexicon 0.1 refuses to load an index with embeddings, so it can't compact away the embeddings it doesn't know.
+
 ## Production
 
 **Store the index on object storage.** A container's disk is wiped on every deploy, so in any environment other than `local` or `testing`, Lexicon refuses to boot on a local disk. On Laravel Cloud, attach a bucket as your default disk and Lexicon uses it automatically. Elsewhere, set `FILESYSTEM_DISK` or `LEXICON_DISK`, such as `LEXICON_DISK=s3`. On a single long-lived server, you can set `LEXICON_ALLOW_LOCAL_DISK=true` instead.
@@ -77,7 +95,8 @@ Each write is stored as a small file on the disk and applied to the writing proc
 ## Limits
 
 - **Each process holds its indexes in memory**, which suits up to a few hundred thousand rows. A 100,000-post index takes about 40 MiB and answers most searches in about a millisecond.
-- **Semantic and hybrid search aren't supported yet**, and there's no typo tolerance.
+- **There's no typo tolerance yet.**
+- **Import embeddings from a queue worker on small instances**, with `SEARCH_QUEUE=true`. A console command runs no ticks, so `search:import` without a queue holds every embedding it writes in memory until it exits: about 1.2 GiB at its peak for 100,000 rows of 1,536 dimensions.
 - **Long-running console commands** only see other processes' writes if they run ticks, with `#[command(.., long_running, with_ticks)]`.
 
 ## Contributing

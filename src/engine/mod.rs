@@ -20,12 +20,13 @@ mod collection;
 mod column;
 mod segment;
 mod text;
+mod vector;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
-use laravel::search::{Document, Engine, Hits, Index, Search};
+use laravel::search::{Document, EMBEDDING_COLUMN, Engine, Hits, Index, Search};
 use laravel::storage::{self, Disk, NotFound};
 use laravel::stream::TryStreamExt;
 use laravel::time::ToSpan;
@@ -36,6 +37,7 @@ use ulid::{Generator, Ulid};
 use self::codec::corrupt;
 use self::collection::{Change, Collection};
 use self::segment::{Builder, DocsWriter, Schema, Segment};
+use self::vector::Embedding;
 use crate::LexiconConfig;
 
 /// The largest file Lexicon reads: segments hold whole indexes, so they may be large.
@@ -56,8 +58,10 @@ const COMPACT_BYTES: usize = 4 << 20;
 /// How many segments an index holds before compaction merges them into one.
 const MERGE_AT: usize = 10;
 
-/// The version of the manifest's layout.
-const MANIFEST_FORMAT: u16 = 1;
+/// The newest version of the manifest's layout that this version reads. An index of a model
+/// with embeddings writes version 2, which Lexicon 0.1 refuses, so a 0.1 process still running in a
+/// rolling deploy can't compact the index into segments without its embeddings.
+const MANIFEST_FORMAT: u16 = 2;
 
 /// The segments that hold an index, as of one compaction.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -443,7 +447,11 @@ impl Lexicon {
                     return Ok(());
                 }
                 let manifest = Manifest {
-                    format: MANIFEST_FORMAT,
+                    format: if shard.schema.dimensions.is_some() {
+                        MANIFEST_FORMAT
+                    } else {
+                        1
+                    },
                     flushed,
                     segments: listed,
                     covered,
@@ -503,12 +511,33 @@ impl Engine for LexiconEngine {
         if documents.is_empty() {
             return Ok(());
         }
+        // The embedding leaves the fields, to be stored as 8-bit codes...
+        let mut embeddings = Vec::with_capacity(documents.len());
         let documents = documents
             .iter()
-            .map(|document| (document.key.clone(), document.fields.clone()))
+            .map(|document| {
+                let mut fields = document.fields.clone();
+                let embedding = index
+                    .dimensions
+                    .and_then(|_| fields.remove(EMBEDDING_COLUMN))
+                    .and_then(|vector| Embedding::from_json(&vector));
+                embeddings.push(embedding);
+                (document.key.clone(), fields)
+            })
             .collect();
+        if embeddings.iter().all(Option::is_none) {
+            embeddings.clear();
+        }
 
-        self.0.write(index, Change::Upsert { documents }).await
+        self.0
+            .write(
+                index,
+                Change::Upsert {
+                    documents,
+                    embeddings,
+                },
+            )
+            .await
     }
 
     async fn delete(&self, index: &Index, keys: &[Json]) -> laravel::Result<()> {
@@ -527,7 +556,7 @@ impl Engine for LexiconEngine {
     }
 
     async fn search(&self, index: &Index, search: &Search) -> laravel::Result<Hits> {
-        let weights = collection::weights(index, search)?;
+        let plan = collection::plan(index, search)?;
         let shard = self.0.shard(index).await?;
 
         // Most searches share the lock; the first search after new words reach the memtable
@@ -535,13 +564,13 @@ impl Engine for LexiconEngine {
         {
             let state = read(&shard.state);
             if state.collection.ready(search) {
-                let (keys, total, raw) = state.collection.search(index, search, &weights);
+                let (keys, total, raw) = state.collection.search(index, search, &plan);
                 return Ok(Hits::new(keys, total).raw(raw));
             }
         }
         let mut state = write(&shard.state);
         state.collection.prepare();
-        let (keys, total, raw) = state.collection.search(index, search, &weights);
+        let (keys, total, raw) = state.collection.search(index, search, &plan);
 
         Ok(Hits::new(keys, total).raw(raw))
     }

@@ -5,8 +5,9 @@
 //!
 //! - `{id}.idx`: the magic bytes, the format version, and tagged sections, then a CRC-32 of
 //!   everything before it. A reader skips a section whose tag it doesn't know, so a later version
-//!   can add one. The sections are the schema, the keys, the versions, the word index, and one
-//!   column of values for each filterable or sortable field.
+//!   can add one. The sections are the schema, the keys, the versions, the word index, one
+//!   column of values for each filterable or sortable field, and, for a model with embeddings,
+//!   each document's embedding as 8-bit codes.
 //! - `{id}.docs`: every document's marked fields as JSON, in blocks of 1,024 compressed with LZ4.
 //!   A process reads it only to build the segment again after the model's marks change, or to
 //!   merge segments, one block at a time.
@@ -20,6 +21,7 @@ use super::codec::{Reader, Writer, corrupt, crc32};
 use super::collection::Entry;
 use super::column::Column;
 use super::text::{TOKENIZER, TextIndex};
+use super::vector::Vectors;
 
 const MAGIC: &[u8; 8] = b"LEXICON\0";
 
@@ -31,13 +33,17 @@ const KEYS: u8 = 2;
 const VERSIONS: u8 = 3;
 const TEXT: u8 = 4;
 const COLUMNS: u8 = 5;
+const VECTORS: u8 = 6;
 
-/// What a segment is built for: the fields a search matches as text, in order, and the fields it
-/// filters or orders by.
+/// What a segment is built for: the fields a search matches as text, in order, the fields it
+/// filters or orders by, and the dimensions of the model's embeddings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Schema {
     pub text: Vec<String>,
     pub columns: Vec<String>,
+    /// Absent for a model without embeddings, so its segments read as Lexicon 0.1 wrote them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
 }
 
 impl Schema {
@@ -56,6 +62,7 @@ impl Schema {
                 .filter(|field| field.filter || field.sort)
                 .map(|field| field.name.to_owned())
                 .collect(),
+            dimensions: index.dimensions,
         }
     }
 }
@@ -71,6 +78,7 @@ pub(crate) struct Segment {
     pub text: TextIndex,
     /// The values of each of the schema's columns, by slot.
     pub columns: Vec<Column>,
+    pub vectors: Vectors,
 }
 
 /// Builds a segment one entry at a time, so a merge needn't hold every document at once.
@@ -81,6 +89,7 @@ pub(crate) struct Builder {
     deleted: Vec<bool>,
     text: TextIndex,
     columns: Vec<Vec<Json>>,
+    vectors: Vectors,
 }
 
 impl Builder {
@@ -92,6 +101,7 @@ impl Builder {
             deleted: Vec::new(),
             text: TextIndex::sealed(schema.text.clone()),
             columns: vec![Vec::new(); schema.columns.len()],
+            vectors: Vectors::new(schema.dimensions),
         }
     }
 
@@ -101,6 +111,9 @@ impl Builder {
         // A deletion has no text, so the word index never holds its slot...
         if let Some(fields) = &entry.fields {
             self.text.insert(slot, fields);
+            if let Some(embedding) = &entry.embedding {
+                self.vectors.push(slot, embedding);
+            }
         }
         for (column, name) in self.columns.iter_mut().zip(&self.schema.columns) {
             let value = entry
@@ -131,6 +144,7 @@ impl Builder {
             deleted: self.deleted,
             text: self.text,
             columns: self.columns.into_iter().map(Column::new).collect(),
+            vectors: self.vectors,
         }
     }
 }
@@ -181,6 +195,9 @@ impl Segment {
                 }
             }
         });
+        if self.schema.dimensions.is_some() {
+            section(VECTORS, &|body| self.vectors.encode(body));
+        }
 
         let checksum = crc32(&out.0);
         out.0.extend_from_slice(&checksum.to_le_bytes());
@@ -206,8 +223,8 @@ impl Segment {
         }
         let tokenizer = u16::from_le_bytes(input.take(2)?.try_into().map_err(|_| corrupt())?);
 
-        let (mut schema, mut keys, mut versions, mut text, mut columns) =
-            (None, None, None, None, None);
+        let (mut schema, mut keys, mut versions, mut text, mut columns, mut vectors) =
+            (None, None, None, None, None, None);
         while !input.is_empty() {
             let tag = input.byte()?;
             let body = input.bytes()?;
@@ -225,6 +242,7 @@ impl Segment {
                 VERSIONS => versions = Some(section),
                 TEXT => text = Some(section),
                 COLUMNS => columns = Some(section),
+                VECTORS => vectors = Some(section),
                 // A section from a later version of the format...
                 _ => {}
             }
@@ -257,6 +275,10 @@ impl Segment {
             }
             columns.push(Column::new(column));
         }
+        let vectors = match vectors {
+            Some(mut input) => Vectors::decode(schema.dimensions, &mut input, slots)?,
+            None => Vectors::new(schema.dimensions),
+        };
 
         Ok(Self {
             schema,
@@ -266,6 +288,7 @@ impl Segment {
             deleted,
             text,
             columns,
+            vectors,
         })
     }
 }

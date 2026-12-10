@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use laravel::config::filesystems::{Filesystems, LocalDisk};
+use laravel::db::Vector;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{create, model, update};
 use laravel::search::{self, Searchable};
@@ -40,6 +41,52 @@ pub struct OldPost {
 }
 
 impl Searchable for OldPost {}
+
+/// A recipe, embedded from its body by [`meaning`].
+#[model(searchable(embedding(dimensions = 70)))]
+pub struct Recipe {
+    pub id: i64,
+    #[search]
+    pub title: String,
+    #[search]
+    pub body: String,
+    #[search(filterable)]
+    pub published: bool,
+}
+
+impl Searchable for Recipe {
+    fn embedding_input(&self) -> Option<String> {
+        Some(self.body.clone())
+    }
+}
+
+/// A stand-in for an embedding model: each word about pasta, soup, or dessert adds to that
+/// meaning's dimension, and every text has a little of the last one, so none is all zeros. The
+/// dimensions span two 64-bit words of sign bits.
+fn meaning(text: &str) -> Vector {
+    let mut vector = vec![0.0_f32; 70];
+    vector[69] = 0.1;
+    for word in text.split(|character: char| !character.is_alphanumeric()) {
+        let dimension = match word.to_lowercase().as_str() {
+            "carbonara" | "spaghetti" | "guanciale" | "lasagne" => 0,
+            "ramen" | "pho" | "broth" | "stock" | "soup" => 1,
+            "tiramisu" | "mascarpone" | "cake" => 2,
+            _ => continue,
+        };
+        vector[dimension] += 1.0;
+    }
+    Vector::from(vector)
+}
+
+async fn recipe(title: &str, body: &str, published: bool) -> laravel::Result<i64> {
+    Ok(create!(Recipe {
+        title,
+        body,
+        published,
+    })
+    .await?
+    .id)
+}
 
 /// A directory for one test's indexes, removed when the test ends.
 struct Storage(PathBuf);
@@ -86,6 +133,11 @@ fn configure(storage: &Storage) -> ApplicationBuilder {
         })
         .with_providers(|providers| {
             providers.add(LexiconServiceProvider);
+        })
+        .with_services(|app| {
+            app.search().embed_with(|texts: Vec<String>| async move {
+                Ok(texts.iter().map(|text| meaning(text)).collect())
+            });
         })
         .with_migrations(migrations())
         .refresh_database()
@@ -685,4 +737,114 @@ async fn production_refuses_a_local_disk_unless_allowed() -> laravel::Result<()>
     boot_in_production(&storage, &[("LEXICON_ALLOW_LOCAL_DISK", "true")]).await?;
     // An application that installs Lexicon but searches with another engine boots...
     boot_in_production(&storage, &[("SEARCH_ENGINE", "database")]).await
+}
+
+#[laravel::test]
+async fn semantic_searches_rank_by_meaning() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "4")
+        .create();
+    let ids = app
+        .scope(async || {
+            Ok::<_, laravel::Error>([
+                recipe("Carbonara", "Guanciale and pecorino.", true).await?,
+                recipe("Ramen", "Pork broth.", true).await?,
+                recipe("Tiramisu", "Mascarpone.", true).await?,
+                recipe("Al forno", "Lasagne sheets.", false).await?,
+            ])
+        })
+        .await?;
+
+    // The same searches from the memtable, then from a segment's vectors...
+    app.scope(async || assert_ranks_by_meaning(ids).await)
+        .await?;
+    app.tick("lexicon-refresh").await?;
+    assert_eq!(storage.files("lexicon/recipes/segments").len(), 2);
+    configure(&storage)
+        .create()
+        .scope(async || assert_ranks_by_meaning(ids).await)
+        .await?;
+
+    // A model without embeddings can't search by meaning...
+    let error = app
+        .scope(async || Post::search("pasta").semantic().keys().await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("embedding"), "{error}");
+
+    Ok(())
+}
+
+async fn assert_ranks_by_meaning(
+    [carbonara, ramen, tiramisu, lasagne]: [i64; 4],
+) -> laravel::Result<()> {
+    // No recipe says "spaghetti", but two are pasta; equal similarities put the newest first...
+    assert_eq!(
+        Recipe::search("spaghetti").semantic().keys().await?,
+        [lasagne, carbonara, tiramisu, ramen]
+    );
+    assert_eq!(
+        Recipe::search("spaghetti")
+            .semantic()
+            .min_similarity(0.5)
+            .filter(Recipe::published.eq(true))
+            .keys()
+            .await?,
+        [carbonara]
+    );
+    let page = Recipe::search("soup")
+        .semantic()
+        .min_similarity(0.5)
+        .paginate(15)
+        .await?;
+    assert_eq!(page.total(), 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn hybrid_searches_fuse_words_and_meaning() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage).create();
+    app.scope(async || {
+        let ramen = recipe("Ramen", "Pork stock.", true).await?;
+        let pho = recipe("Pho", "Beef broth.", true).await?;
+        let market = recipe("Stock market", "Shares.", true).await?;
+        recipe("Tiramisu", "Mascarpone.", true).await?;
+
+        // "Stock" is a word of the ramen and the market, and a meaning of the ramen and the pho...
+        let keys = Recipe::search("stock")
+            .hybrid()
+            .min_similarity(0.5)
+            .keys()
+            .await?;
+        assert_eq!(keys[0], ramen);
+        let mut found = keys.clone();
+        found.sort_unstable();
+        assert_eq!(found, [ramen, pho, market]);
+        let page = Recipe::search("stock")
+            .hybrid()
+            .min_similarity(0.5)
+            .paginate(15)
+            .await?;
+        assert_eq!(page.total(), 3);
+
+        // Without a cutoff, every recipe has a meaning to rank...
+        let page = Recipe::search("stock").hybrid().paginate(15).await?;
+        assert_eq!(page.total(), 4);
+
+        // Meaning counts a hundred times as much, so the newest of the two soups comes first...
+        assert_eq!(
+            Recipe::search("stock")
+                .hybrid()
+                .weights(0.01, 1.0)
+                .keys()
+                .await?[0],
+            pho
+        );
+
+        Ok(())
+    })
+    .await
 }

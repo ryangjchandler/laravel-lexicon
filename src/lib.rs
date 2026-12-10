@@ -1,4 +1,4 @@
-//! Embedded full-text search for Laravel Rust, backed by object storage.
+//! Embedded full-text and semantic search for Laravel Rust, backed by object storage.
 //!
 //! Lexicon is a search engine for `laravel::search` that runs inside the application. It keeps
 //! each index in memory, answers searches without a network request, and stores every write on
