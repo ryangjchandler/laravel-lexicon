@@ -82,7 +82,10 @@ failed() {
 # engine's container stops, such as when it runs out of memory, it stops the binary too, rather
 # than leave queued jobs retrying against it, and it stops a phase that runs over BENCH_TIMEOUT.
 limited() {
-    sudo --preserve-env systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
+    # Some sudo configurations ignore --preserve-env, so the settings pass through `env`...
+    local settings
+    mapfile -t settings < <(env | grep -E '^(BENCH_|MEILISEARCH_|TYPESENSE_|MALLOC_|PATH=|HOME=)')
+    sudo env "${settings[@]}" systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
         -p MemoryMax="$APP_MEMORY" -p MemorySwapMax=0 -p AllowedCPUs="$APP_CPU" \
         -- "$binary" "$@" &
     local driver=$! deadline=$((SECONDS + ${BENCH_TIMEOUT:-1200} + 60))
@@ -283,4 +286,9 @@ done
 
 step "Results in $BENCH_WORK"
 "$binary" report | tee "$BENCH_WORK/results.md"
+# A run where no engine finished an import measured nothing, so it fails rather than publish...
+if ! grep -q 'until searchable' "$BENCH_WORK/results.jsonl"; then
+    echo "No engine finished an import; see the failures above" >&2
+    exit 1
+fi
 [ -z "${BENCHMARKS:-}" ] || cp "$BENCH_WORK/results.md" "$BENCHMARKS"
