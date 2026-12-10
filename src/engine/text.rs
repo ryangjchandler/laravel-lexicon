@@ -3,6 +3,8 @@
 //!
 //! Documents are numbered slots, which the collection assigns. Each word's postings are one flat
 //! list sorted by slot, so a search intersects words by merging lists, and a bulk load appends.
+//! A segment's index never changes once built, so it packs every list into one buffer of varints,
+//! about a third of the size of the lists the memtable edits.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -83,8 +85,13 @@ pub(crate) struct TextIndex {
     sorted: Vec<u32>,
     /// Word IDs added since `sorted` was last merged.
     unsorted: Vec<u32>,
-    /// Each word's postings, by ID, sorted by slot and field.
+    /// Each word's postings, by ID, sorted by slot and field, until [`pack`](Self::pack).
     postings: Vec<Vec<Posting>>,
+    /// Each word's postings once packed: where each word's start in `packed`, by ID, then the
+    /// end. Each posting is the varint of its slot's distance from the previous posting's slot,
+    /// then the varint of its count shifted left by [`field_bits`] and or'd with its field.
+    starts: Vec<u32>,
+    packed: Vec<u8>,
     /// How many documents hold each word, by ID.
     frequencies: Vec<u32>,
     /// The word IDs each slot holds, to remove the slot's postings. Empty for a segment, which
@@ -110,6 +117,8 @@ impl TextIndex {
             sorted: Vec::new(),
             unsorted: Vec::new(),
             postings: Vec::new(),
+            starts: Vec::new(),
+            packed: Vec::new(),
             frequencies: Vec::new(),
             slot_words: Vec::new(),
             removable: true,
@@ -126,6 +135,46 @@ impl TextIndex {
         Self {
             removable: false,
             ..Self::new(fields)
+        }
+    }
+
+    /// Pack the postings of an index that never changes again, such as a segment's.
+    pub(crate) fn pack(&mut self) {
+        debug_assert!(!self.removable);
+        let bits = field_bits(self.fields.len());
+        let mut out = Writer::default();
+        self.starts.reserve(self.postings.len() + 1);
+        for postings in std::mem::take(&mut self.postings) {
+            self.starts.push(offset(out.0.len()));
+            let mut previous = 0;
+            for posting in postings {
+                out.varint(u64::from(posting.slot - previous));
+                out.varint(u64::from(posting.count) << bits | u64::from(posting.field));
+                previous = posting.slot;
+            }
+        }
+        self.starts.push(offset(out.0.len()));
+        out.0.shrink_to_fit();
+        self.packed = out.0;
+    }
+
+    /// The postings of the word `id`, in order.
+    fn postings(&self, id: u32) -> Postings<'_> {
+        let id = id as usize;
+        if self.starts.is_empty() {
+            Postings {
+                list: &self.postings[id],
+                packed: &[],
+                slot: 0,
+                bits: 0,
+            }
+        } else {
+            Postings {
+                list: &[],
+                packed: &self.packed[self.starts[id] as usize..self.starts[id + 1] as usize],
+                slot: 0,
+                bits: field_bits(self.fields.len()),
+            }
         }
     }
 
@@ -312,31 +361,26 @@ impl TextIndex {
         stats: &'a Stats<'_>,
     ) -> impl Iterator<Item = (u32, f32)> + 'a {
         let width = self.fields.len();
-        let postings = &self.postings[id as usize];
+        let mut postings = self.postings(id).peekable();
 
-        let mut position = 0;
         std::iter::from_fn(move || {
-            let slot = postings.get(position)?.slot;
+            let slot = postings.peek()?.slot;
             let mut score = 0.0;
-            while let Some(posting) = postings
-                .get(position)
-                .filter(|posting| posting.slot == slot)
-            {
+            while let Some(posting) = postings.next_if(|posting| posting.slot == slot) {
                 let field = posting.field as usize;
                 let count = f32::from(posting.count);
                 let length = self.lengths[slot as usize * width + field] as f32;
                 let saturated = count * (K1 + 1.0)
                     / (count + K1 * (1.0 - B + B * length / stats.averages[field]));
                 score += stats.weights[field] * idf * saturated;
-                position += 1;
             }
             Some((slot, score))
         })
     }
 
-    /// Write the index, which must be sorted, as a segment stores it.
+    /// Write the index, which must be sorted and packed, as a segment stores it.
     pub(crate) fn encode(&self, out: &mut Writer) {
-        debug_assert!(self.is_sorted());
+        debug_assert!(self.is_sorted() && !self.starts.is_empty());
         let held: Vec<u32> = self
             .sorted
             .iter()
@@ -347,15 +391,8 @@ impl TextIndex {
         out.varint(held.len() as u64);
         for id in held {
             out.bytes(self.names[id as usize].as_bytes());
-            let postings = &self.postings[id as usize];
-            out.varint(postings.len() as u64);
-            let mut previous = 0;
-            for posting in postings {
-                out.varint(u64::from(posting.slot - previous));
-                out.varint(u64::from(posting.field));
-                out.varint(u64::from(posting.count));
-                previous = posting.slot;
-            }
+            let id = id as usize;
+            out.bytes(&self.packed[self.starts[id] as usize..self.starts[id + 1] as usize]);
         }
         out.varint(self.lengths.len() as u64);
         for length in &self.lengths {
@@ -371,8 +408,10 @@ impl TextIndex {
         let words = input.count()?;
         index.names.reserve(words);
         index.ids.reserve(words);
-        index.postings.reserve(words);
         index.frequencies.reserve(words);
+        index.starts.reserve(words + 1);
+        let mut packed = Writer::default();
+        let mut slots = 0_u32;
         let mut previous_name: Option<&str> = None;
         for id in 0..words {
             let name = input.str()?;
@@ -381,31 +420,41 @@ impl TextIndex {
                 return Err(corrupt());
             }
             previous_name = Some(name);
-            let count = input.count()?;
-            let mut postings = Vec::with_capacity(count);
+
+            // Check the postings once, so searches can read them without checks...
+            let bytes = input.bytes()?;
+            let mut postings = Reader::new(bytes);
             let mut slot = 0_u32;
             let mut frequency = 0;
-            for position in 0..count {
-                let delta = input.u32()?;
-                if position == 0 || delta > 0 {
+            while !postings.is_empty() {
+                let delta = postings.u32()?;
+                if frequency == 0 || delta > 0 {
                     frequency += 1;
                 }
                 slot = slot.checked_add(delta).ok_or_else(corrupt)?;
-                let field = u16::try_from(input.varint()?).map_err(|_| corrupt())?;
-                if usize::from(field) >= width {
+                let packed = postings.varint()?;
+                let bits = field_bits(width);
+                if packed & ((1 << bits) - 1) >= width as u64
+                    || packed >> bits > u64::from(u16::MAX)
+                {
                     return Err(corrupt());
                 }
-                let count = u16::try_from(input.varint()?).unwrap_or(u16::MAX);
-                postings.push(Posting { slot, field, count });
             }
+            if frequency > 0 {
+                slots = slots.max(slot + 1);
+            }
+            index.starts.push(offset(packed.0.len()));
+            packed.0.extend_from_slice(bytes);
+
             let id = u32::try_from(id).map_err(|_| corrupt())?;
             let name: Box<str> = name.into();
             index.ids.insert(name.clone(), id);
             index.names.push(name);
-            index.postings.push(postings);
             index.frequencies.push(frequency);
             index.sorted.push(id);
         }
+        index.starts.push(offset(packed.0.len()));
+        index.packed = packed.0;
         let lengths = input.count()?;
         if (width == 0 && lengths != 0) || (width != 0 && lengths % width != 0) {
             return Err(corrupt());
@@ -416,12 +465,7 @@ impl TextIndex {
             index.total_lengths[position % width] += u64::from(length);
             index.lengths.push(length);
         }
-        let slots = lengths.checked_div(width).unwrap_or(0);
-        if index.postings.iter().any(|postings| {
-            postings
-                .last()
-                .is_some_and(|last| last.slot as usize >= slots)
-        }) {
+        if slots as usize > lengths.checked_div(width).unwrap_or(0) {
             return Err(corrupt());
         }
 
@@ -526,4 +570,58 @@ fn intersect(left: Vec<(u32, f32)>, right: &[(u32, f32)]) -> Vec<(u32, f32)> {
             (*other == slot).then_some((slot, score + other_score))
         })
         .collect()
+}
+
+/// One word's postings, from the memtable's list or a segment's packed buffer.
+struct Postings<'a> {
+    list: &'a [Posting],
+    packed: &'a [u8],
+    slot: u32,
+    bits: u32,
+}
+
+impl Iterator for Postings<'_> {
+    type Item = Posting;
+
+    fn next(&mut self) -> Option<Posting> {
+        if let Some((first, rest)) = self.list.split_first() {
+            self.list = rest;
+            return Some(*first);
+        }
+        if self.packed.is_empty() {
+            return None;
+        }
+        // `decode` checked every varint...
+        self.slot += varint(&mut self.packed) as u32;
+        let packed = varint(&mut self.packed);
+        Some(Posting {
+            slot: self.slot,
+            field: (packed & ((1 << self.bits) - 1)) as u16,
+            count: (packed >> self.bits) as u16,
+        })
+    }
+}
+
+/// Read a varint from the front of `bytes`, which holds a whole one.
+fn varint(bytes: &mut &[u8]) -> u64 {
+    let mut value = 0_u64;
+    let mut shift = 0;
+    loop {
+        let byte = bytes[0];
+        *bytes = &bytes[1..];
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// How many low bits of a packed posting hold its field.
+fn field_bits(fields: usize) -> u32 {
+    fields.next_power_of_two().trailing_zeros()
+}
+
+fn offset(length: usize) -> u32 {
+    u32::try_from(length).expect("a segment's postings take less than 4 GiB")
 }

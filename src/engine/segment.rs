@@ -120,6 +120,7 @@ impl Builder {
 
     pub(crate) fn finish(mut self) -> Segment {
         self.segment.text.sort();
+        self.segment.text.pack();
         self.segment
     }
 }
