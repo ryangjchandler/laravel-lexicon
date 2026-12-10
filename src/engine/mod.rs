@@ -12,7 +12,7 @@
 //! A process loads an index from the disk on its first search or write, answers every search from
 //! memory, and applies its own writes to memory as it stores them. It reads other processes'
 //! writes, such as a queue worker's, every `LEXICON_REFRESH_EVERY`. Once enough log files collect,
-//! or they reach [`COMPACT_BYTES`], compaction writes them as a new segment, and merges the
+//! or they reach [`COMPACT_BYTES`], compaction writes them as a new segment, and merges small
 //! segments once there are many. A refresh compacts, and so does a write that makes compaction
 //! due, in the background, so a long import compacts as it goes even in a console command,
 //! which runs no refreshes.
@@ -58,8 +58,16 @@ const GRACE: Duration = Duration::from_secs(60 * 60);
 /// segment, whatever `LEXICON_COMPACT_AFTER` says, so a large import doesn't fill the memory.
 const COMPACT_BYTES: usize = 4 << 20;
 
-/// How many segments an index holds before compaction merges them into one.
+/// How many segments small enough to merge an index holds before compaction merges them.
 const MERGE_AT: usize = 10;
+
+/// About the most memory a merged segment takes, which a merge holds twice while it runs: the
+/// segments it merges, and the merged one. A segment over half of it stays as it is until changes
+/// and deletions leave less than half of its documents current.
+const MERGE_BYTES: usize = 64 << 20;
+
+/// About the memory each document takes in a segment besides its embedding's codes.
+const ROW_BYTES: usize = 400;
 
 /// The newest version of the manifest's layout that this version reads. An index of a model
 /// with embeddings writes version 2, which Lexicon 0.1 refuses, so a 0.1 process still running in a
@@ -383,7 +391,7 @@ impl Lexicon {
         Ok(state.due(self.config.compact_after))
     }
 
-    /// Write the log files no manifest covers as a new segment, or merge every segment into one
+    /// Write the log files no manifest covers as a new segment, merging the small segments into it
     /// once there are [`MERGE_AT`], then write a manifest that lists them. It holds a cache lock
     /// so that two processes don't compact the same index at once.
     async fn compact(&self, name: &str, shard: &Shard) -> laravel::Result<()> {
@@ -413,54 +421,112 @@ impl Lexicon {
                     )
                 };
 
-                // A merge keeps each key's newest copy, reading one segment's documents at a
-                // time, and drops deletions older than any write that could still be racing
-                // them...
-                let merge = segments.len() + 1 >= MERGE_AT;
+                // A merge takes the segments still small enough to merge, smallest first, while
+                // the merged segment stays under `MERGE_BYTES`, so it never holds more than that
+                // twice while it runs...
                 let (segments, loaded): (Vec<String>, Vec<Arc<Segment>>) =
                     segments.into_iter().unzip();
+                let counts: Vec<usize> = live
+                    .iter()
+                    .map(|live| live.iter().filter(|live| **live).count())
+                    .collect();
+                let most =
+                    MERGE_BYTES / (ROW_BYTES + shard.schema.dimensions.unwrap_or(0) as usize);
+                let mut small: Vec<usize> = (0..segments.len())
+                    .filter(|source| counts[*source] < most / 2)
+                    .collect();
+                let mut merging = vec![false; segments.len()];
+                if small.len() + 1 >= MERGE_AT {
+                    small.sort_by_key(|source| counts[*source]);
+                    let mut rows = memtable.len();
+                    for (taken, source) in small.into_iter().enumerate() {
+                        if taken >= 2 && rows + counts[source] > most {
+                            break;
+                        }
+                        rows += counts[source];
+                        merging[source] = true;
+                    }
+                }
+
+                // ...keeps each key's newest copy, reading one segment's documents at a time, and
+                // drops deletions older than any write that could still be racing them, unless a
+                // segment it leaves holds an older copy that the deletion still hides...
                 let forget_before = Ulid::from_datetime(SystemTime::now() - KEEP_DELETIONS_FOR);
+                let mut forget = HashSet::new();
+                if merging.contains(&true) {
+                    for (source, segment) in loaded.iter().enumerate() {
+                        for slot in (0..segment.len()).filter(|slot| {
+                            merging[source]
+                                && live[source][*slot]
+                                && segment.deleted[*slot]
+                                && segment.versions[*slot] < forget_before
+                        }) {
+                            forget.insert(segment.keys.get(slot).to_json().to_string());
+                        }
+                    }
+                    forget.extend(
+                        memtable
+                            .iter()
+                            .filter(|entry| entry.fields.is_none() && entry.version < forget_before)
+                            .map(|entry| entry.key.to_string()),
+                    );
+                    for (source, segment) in loaded.iter().enumerate() {
+                        if !merging[source] && !forget.is_empty() {
+                            for slot in 0..segment.len() {
+                                forget.remove(&segment.keys.get(slot).to_json().to_string());
+                            }
+                        }
+                    }
+                }
+                let forget = Arc::new(forget);
                 let keep = move |entry: &collection::Entry| {
-                    !merge || entry.fields.is_some() || entry.version >= forget_before
+                    entry.fields.is_some() || !forget.contains(&entry.key.to_string())
                 };
+
                 let mut builder = Builder::new(&shard.schema);
-                let mut embedded = memtable
+                let embedded = memtable
                     .iter()
                     .filter(|entry| entry.embedding.is_some())
-                    .count();
-                if merge {
-                    embedded += loaded
+                    .count()
+                    + loaded
                         .iter()
                         .zip(&live)
-                        .map(|(segment, live)| segment.vectors.live(live))
+                        .zip(&merging)
+                        .filter(|(_, merging)| **merging)
+                        .map(|((segment, live), _)| segment.vectors.live(live))
                         .sum::<usize>();
-                }
                 builder.reserve_vectors(embedded);
                 let mut docs = DocsWriter::default();
-                if merge {
-                    // ...with each embedding from the loaded segment's vectors...
-                    for ((id, live), segment) in segments.iter().zip(live).zip(loaded) {
-                        let bytes = get(&disk, &format!("{dir}/segments/{id}.docs"))
-                            .await?
-                            .ok_or_else(|| missing(&dir, id))?;
-                        (builder, docs) = laravel::task::spawn_blocking(move || {
-                            let mut slot = 0;
-                            segment::read_docs(&bytes, |mut entry| {
-                                if *live.get(slot).ok_or_else(corrupt)? && keep(&entry) {
-                                    entry.embedding = segment.vectors.get(slot as u32);
-                                    builder.push(&entry);
-                                    docs.push(&entry)?;
-                                }
-                                slot += 1;
-                                Ok(())
-                            })?;
-                            if slot != live.len() {
-                                return Err(corrupt());
-                            }
-                            Ok::<_, laravel::Error>((builder, docs))
-                        })
-                        .await??;
+                // ...with each embedding from the loaded segment's vectors...
+                let mut listed = Vec::new();
+                for (((id, live), segment), merging) in
+                    segments.into_iter().zip(live).zip(loaded).zip(merging)
+                {
+                    if !merging {
+                        listed.push(id);
+                        continue;
                     }
+                    let bytes = get(&disk, &format!("{dir}/segments/{id}.docs"))
+                        .await?
+                        .ok_or_else(|| missing(&dir, &id))?;
+                    let keep = keep.clone();
+                    (builder, docs) = laravel::task::spawn_blocking(move || {
+                        let mut slot = 0;
+                        segment::read_docs(&bytes, |mut entry| {
+                            if *live.get(slot).ok_or_else(corrupt)? && keep(&entry) {
+                                entry.embedding = segment.vectors.get(slot as u32);
+                                builder.push(&entry);
+                                docs.push(&entry)?;
+                            }
+                            slot += 1;
+                            Ok(())
+                        })?;
+                        if slot != live.len() {
+                            return Err(corrupt());
+                        }
+                        Ok::<_, laravel::Error>((builder, docs))
+                    })
+                    .await??;
                 }
                 let built = laravel::task::spawn_blocking(move || {
                     for entry in memtable.iter().filter(|entry| keep(entry)) {
@@ -474,7 +540,6 @@ impl Lexicon {
                 })
                 .await??;
 
-                let mut listed = if merge { Vec::new() } else { segments };
                 if let Some((segment, docs)) = built {
                     let id = self.version().to_string();
                     disk.put(&format!("{dir}/segments/{id}.docs"), docs).await?;

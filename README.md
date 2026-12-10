@@ -96,7 +96,7 @@ Each write is stored as a small file on the disk and applied to the writing proc
 
 - **Each process holds its indexes in memory**, which suits up to a few hundred thousand rows. A 100,000-post index takes about 40 MiB and answers most searches in about a millisecond.
 - **There's no typo tolerance yet.**
-- **Merging segments with embeddings briefly needs about three times their size**, because the old segments keep answering searches while the merged one is built and written. For 100,000 rows of 1,536 dimensions, a merge peaks at about 400–550 MiB of heap, so use an instance with 1 GiB of memory or more.
+- **Embeddings take most of the memory.** 100,000 rows of 1,536 dimensions take about 250 MiB once loaded, and importing them peaks at about 400 MiB, because a merge briefly holds its segments twice.
 - **Long-running console commands** only see other processes' writes if they run ticks, with `#[command(.., long_running, with_ticks)]`.
 
 ## Contributing
