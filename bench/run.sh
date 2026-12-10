@@ -71,8 +71,10 @@ step() { printf '\n==> %s\n' "$*" >&2; }
 
 # Records a failure in the results, so the report shows it beside the measurements.
 failed() {
-    printf '{"engine":"%s","workload":"%s","rows":%s,"metric":"%s","value":%s,"unit":""}\n' \
-        "$BENCH_LABEL" "$BENCH_WORKLOAD" "$ROWS" "$1" "$2" >>"$BENCH_WORK/results.jsonl"
+    jq -cn --arg commit "$BENCH_COMMIT" --arg engine "$BENCH_LABEL" --arg workload "$BENCH_WORKLOAD" \
+        --argjson rows "$ROWS" --arg metric "$1" --argjson value "$2" \
+        '{commit: $commit, engine: $engine, workload: $workload, rows: $rows, metric: $metric,
+          value: $value, unit: ""}' >>"$BENCH_WORK/results.jsonl"
     printf '    %s\n' "$1" >&2
 }
 
