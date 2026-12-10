@@ -1,26 +1,19 @@
-//! Embedded semantic search for Laravel Rust, backed by object storage.
+//! Embedded full-text search for Laravel Rust, backed by object storage.
+//!
+//! Lexicon is a search engine for `laravel::search` that runs inside the application. It keeps
+//! each index in memory, answers searches without a network request, and stores every write on
+//! a storage disk, such as `local` or `s3`, so other processes and new deploys load it from there.
 
-// This crate follows the layout of a Laravel Rust application, so each kind
-// of code has one place to live:
+// This crate follows the layout of a Laravel Rust application:
 //
 // - `config.rs`: configuration sections, read from environment variables.
-// - `provider.rs`: the service provider that registers everything below with
-//   the application. Keep it to registration; put logic in the modules.
-// - `routes/`: route files, one function per route group.
-// - `http/handlers/`: route handlers, one module per resource. Keep them
-//   `pub`: applications link to package routes by handler path, such as
-//   `route!(laravel_lexicon::http::handlers::greetings::show)`.
-//
-// As the package grows, give each new kind of code its own module, as an
-// application does: `http/middleware/`, `console/` for commands, `services/`
-// for `#[singleton]` and `#[bind]` services, `models/`, `jobs/`, `events/`,
-// and `listeners/`. Declare every module below: Rust skips a file that no
-// `mod` line names, without a warning, so `discover` never sees what's in it.
+// - `provider.rs`: the service provider that registers everything below with the application.
+// - `engine/`: the search engine, its in-memory index, and its storage format.
 
 mod config;
-pub mod http;
+mod engine;
 mod provider;
-mod routes;
 
 pub use config::LexiconConfig;
+pub use engine::Lexicon;
 pub use provider::LexiconServiceProvider;

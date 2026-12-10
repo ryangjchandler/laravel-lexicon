@@ -1,16 +1,28 @@
 # laravel-lexicon
 
-Embedded semantic search for Laravel Rust, backed by object storage.
+An embedded search engine for Laravel Rust, backed by object storage.
+
+Lexicon is a search engine for Laravel's [search](https://laravel.com/rust/docs/search) that runs inside your application. It keeps each index in memory and answers searches without a network request. It stores every write on one of your storage disks, such as `local` or `s3`, so queue workers, other servers, and new deploys share the same index. There's no search service to run.
+
+Your models and search queries stay the same as with any other engine:
+
+```rust
+let posts = Post::search("carbonara")
+    .filter(Post::published.eq(true))
+    .latest(Post::created_at)
+    .paginate(15)
+    .await?;
+```
 
 ## Installation
 
-Add the crate to your Laravel Rust application:
+Add the crate to your Laravel Rust application. Your application already enables `laravel-rust`'s `search` feature and a database driver:
 
 ```shell
 cargo add laravel-lexicon
 ```
 
-Then register the service provider in `src/app.rs`:
+Register the service provider in `src/app.rs`:
 
 ```rust
 Application::configure()
@@ -19,22 +31,78 @@ Application::configure()
     })
 ```
 
+Then choose Lexicon as your search engine in `.env`:
+
+```ini
+SEARCH_ENGINE=lexicon
+```
+
+Lexicon needs no `search:index` step, though running it does no harm. Import your existing rows once:
+
+```shell
+laravel search:import Post
+```
+
+From then on, Laravel keeps the index in sync as your models change, during the request or from queued jobs with `SEARCH_QUEUE=true`. `search:flush`, `search:import --fresh`, and `search:delete-index` work as they do on every engine.
+
+## How it works
+
+Each index lives in its own directory on the disk, `lexicon/posts` for example:
+
+- **Writes** go to `log/`, one small file per sync. The process that writes applies the change to its memory at the same time, so it sees its own writes straight away.
+- **Other processes' writes** reach each server and queue worker within `LEXICON_REFRESH_EVERY` (1 second by default). A tick in each process reads only the log files it hasn't seen.
+- **Compaction** folds the log into one snapshot in `snapshots/` once it holds `LEXICON_COMPACT_AFTER` files. A process that starts later reads the snapshot and the few log files written since.
+- **Searches** never touch the disk. A process loads an index from the disk on its first search or write, then answers every search from memory.
+
+Every write carries a version, a ULID from the writing server's clock, so writes may arrive in any order, or twice, and every process ends with the same documents. Compaction holds a [cache lock](https://laravel.com/rust/docs/cache#atomic-locks), so in production use a shared cache store such as `database` or `redis`, as queued syncs already need.
+
+## Searching
+
+Lexicon matches whole words and treats the last word of the search terms as a prefix, so `carbonara at ho` finds "Carbonara at home". Every word must match. Matching ignores case and punctuation.
+
+Results are ranked by [BM25](https://en.wikipedia.org/wiki/Okapi_BM25) relevance, and a field's `#[search(weight = 3)]` counts three times as much as a field with the default weight of 1. Lexicon treats `#[search(prefix)]` and `#[search(full_text)]` as it treats `#[search]`.
+
+### Beyond Turbopuffer
+
+Lexicon builds its index from your model's marks each time a process loads it, so it lifts several limits of hosted engines:
+
+- **Ordering works with search terms.** `order_by`, `latest`, and `oldest` sort the matches, and relevance breaks ties.
+- **Changing a field's type or marks never needs `search:delete-index`.** Lexicon stores each row's values without a schema and reads your marks on every search, so a changed text mark or weight takes effect on the next deploy. Run `search:import` to rewrite existing rows' values after you mark a new field or change a field's type.
+- **Pagination counts every match exactly**, with no cap on how deep a page may go.
+- **Filters work on the primary key** with every operator: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `is_in`, and `is_not_in`.
+
 ## Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `LEXICON_GREETING` | `Hello from laravel-lexicon!` | The text returned by `GET /lexicon`. |
+| `LEXICON_DISK` | `local` | The [storage disk](https://laravel.com/rust/docs/filesystem) that holds the indexes. Use a shared disk, such as `s3`, when you run more than one server. |
+| `LEXICON_PATH` | `lexicon` | The directory on the disk that holds the indexes, one directory each. |
+| `LEXICON_REFRESH_EVERY` | `1` | How often, in seconds, each server and queue worker reads other processes' writes. On S3, each refresh lists each loaded index's directories. |
+| `LEXICON_COMPACT_AFTER` | `100` | How many log files an index collects before Lexicon compacts them into a snapshot. |
+
+`SEARCH_PREFIX` prefixes Lexicon's index directories as it does every engine's index names.
 
 You can also override the configuration in `src/app.rs`:
 
 ```rust
 Application::configure()
     .with_config(|config, _| {
-        config.section_mut::<laravel_lexicon::LexiconConfig>().greeting = "Hi!".into();
+        config.section_mut::<laravel_lexicon::LexiconConfig>().disk = "s3".into();
     })
 ```
 
+## Limits
+
+- **Every server holds each index it searches in memory.** That suits indexes of up to a few hundred thousand rows. A search for a whole word takes under a millisecond on 100,000 documents. A short prefix that matches most of the index takes longer, about 35 ms when it matches 97,000 documents. A process builds its index on its first search, which takes a few seconds at that size.
+- **Semantic and hybrid search aren't supported yet.** `semantic()`, `hybrid()`, and engine `options` fail with an error that says so. `raw()` returns each hit's key and score, and the total.
+- **There's no typo tolerance yet.**
+- **Ticks run in servers and queue workers.** A long-running console command that searches sees other processes' writes only if it runs ticks, with `#[command(.., long_running, with_ticks)]`. You may also call `Lexicon::refresh` yourself through `Inject<laravel_lexicon::Lexicon>`.
+
 ## Testing
+
+Run your application's tests on the `database` or `discard` engine as Laravel's search guide describes. To test against Lexicon, set `SEARCH_ENGINE=lexicon` and point `LEXICON_DISK` at a disk whose root is a temporary directory, as Lexicon's own tests in `tests/package.rs` do.
+
+To work on Lexicon itself:
 
 ```shell
 cargo test

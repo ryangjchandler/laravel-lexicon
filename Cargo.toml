@@ -3,12 +3,13 @@ name = "laravel-lexicon"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Embedded semantic search for Laravel Rust, backed by object storage."
+description = "An embedded search engine for Laravel Rust, backed by object storage."
 authors = ["Ryan Chandler <ryan@ryangjchandler.co.uk>"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ryangjchandler/laravel-lexicon"
-keywords = ["laravel"]
+keywords = ["laravel", "search", "full-text", "bm25"]
+categories = ["text-processing", "web-programming"]
 include = [
     "src/**",
     "Cargo.toml",
@@ -19,9 +20,20 @@ include = [
 [dependencies]
 # Keep default features off so installing this package doesn't force Inertia or
 # MiniJinja onto every application. Enable only the features your package uses.
-laravel-rust = { version = "0.3", default-features = false, features = [] }
+# `search` is the framework's search API that Lexicon is an engine for. The
+# application picks the database driver.
+laravel-rust = { version = "0.3", default-features = false, features = ["search"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+ulid = { version = "1", features = ["serde"] }
+
+# Search needs a database driver, which the application chooses. docs.rs builds
+# with SQLite so the crate compiles on its own.
+[package.metadata.docs.rs]
+features = ["laravel-rust/database-sqlite"]
 
 # Features only your tests need go here, so they're never pulled into
 # applications that install the package.
 [dev-dependencies]
-laravel-rust = { version = "0.3", default-features = false, features = [] }
+laravel-rust = { version = "0.3", default-features = false, features = ["search", "database-sqlite"] }

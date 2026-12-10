@@ -9,5 +9,5 @@ description: Prepares and publishes a new version of this Laravel Rust package t
 2. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
 3. Run `cargo package --list` and check that it lists every file applications compile. A file missing from the list compiles in this repository but breaks every application that installs the release, so add missing paths to `include` in `Cargo.toml`. The list must contain:
    - `Cargo.toml`, `README.md`, `LICENSE.md`, and every file in `src/`.
-4. Run `cargo publish --dry-run`, which builds the packaged crate the way an application would.
+4. Run `cargo publish --dry-run --features laravel-rust/database-sqlite`, which builds the packaged crate the way an application would. The framework's `search` feature needs a database driver, which applications choose, so the build names one. Pass the same `--features` to `cargo publish`.
 5. Commit the version bump, then ask the user before running `cargo publish` and pushing a `v<version>` tag. A published version can't be replaced, only yanked.

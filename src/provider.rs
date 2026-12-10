@@ -1,10 +1,12 @@
 use laravel::config::{Config, Env};
-use laravel::container::{Container, Registrar};
+use laravel::container::{Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 
-use crate::routes;
+use crate::LexiconConfig;
+use crate::engine::{Lexicon, LexiconEngine};
 
-/// Registers the package with a Laravel application.
+/// Registers Lexicon with a Laravel application as the `lexicon` search engine, which
+/// `SEARCH_ENGINE=lexicon` chooses.
 ///
 /// ```ignore
 /// Application::configure()
@@ -21,16 +23,26 @@ impl ServiceProvider for LexiconServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        // Register every `#[singleton]`, `#[bind]`, `#[command]`, listener,
-        // and scheduled task in this crate.
-        app.discover(env!("CARGO_CRATE_NAME"));
+        let refresh_every = app.config().section::<LexiconConfig>().refresh_every;
 
-        app.routing().web(routes::web::routes);
+        app.singleton(async |app| {
+            Ok(Lexicon::new(
+                app.config().section::<LexiconConfig>().clone(),
+            ))
+        });
+
+        app.search()
+            .extend("lexicon", |app, _definition| async move {
+                Ok(LexiconEngine(app.resolve::<Lexicon>().await?))
+            });
+
+        // Read other processes' writes, such as queued syncs, in each server and queue worker.
+        app.ticks()
+            .every(refresh_every, refresh)
+            .name("lexicon-refresh");
     }
+}
 
-    async fn boot(&self, _app: &Container) -> laravel::Result<()> {
-        // Validate configuration or run startup checks...
-
-        Ok(())
-    }
+async fn refresh(lexicon: Inject<Lexicon>) -> laravel::Result<()> {
+    lexicon.refresh().await
 }
