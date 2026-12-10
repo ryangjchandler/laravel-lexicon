@@ -43,7 +43,7 @@ From then on, Laravel keeps the index in sync as your models change. Every `sear
 
 ## Searching
 
-Every word of the search must match, and the last word matches as a prefix, so `carbonara at ho` finds "Carbonara at home". Results are ranked by relevance, and `#[search(weight = 3)]` makes a field count three times as much.
+Every word of the search must match, and the last word matches as a prefix, so `carbonara at ho` finds "Carbonara at home". Words tolerate typos: one in a word of 5 to 8 letters and two from 9 letters, as on Meilisearch, but never in the first letter, so `crabonara` finds "Carbonara" too. Results are ranked by relevance, with exact spellings above typos, and `#[search(weight = 3)]` makes a field count three times as much.
 
 Lexicon also does a few things hosted engines like Turbopuffer don't:
 
@@ -95,7 +95,6 @@ Each write is stored as a small file on the disk and applied to the writing proc
 ## Limits
 
 - **Each process holds its indexes in memory**, which suits up to a few hundred thousand rows. A 100,000-post index takes about 40 MiB and answers most searches in about a millisecond.
-- **There's no typo tolerance yet.**
 - **Embeddings take most of the memory.** 100,000 rows of 1,536 dimensions take about 250 MiB once loaded, and importing them peaks at about 400 MiB, because a merge briefly holds its segments twice.
 - **Long-running console commands** only see other processes' writes if they run ticks, with `#[command(.., long_running, with_ticks)]`.
 

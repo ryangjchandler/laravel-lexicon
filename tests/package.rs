@@ -209,6 +209,33 @@ async fn searches_match_every_word_and_treat_the_last_as_a_prefix() -> laravel::
 }
 
 #[laravel::test]
+async fn searches_tolerate_typos_by_word_length() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage).create();
+    app.scope(async || {
+        let carbonara = post("Carbonara", "Guanciale.", "pasta", 1).await?;
+        let ramen = post("Weeknight ramen", "Broth.", "soup", 1).await?;
+        let house = post("House salad", "Leaves.", "salad", 1).await?;
+        let horse = post("Horse gram", "Lentils.", "beans", 1).await?;
+
+        // Two typos in a word of nine letters or more, one in five to eight, none below...
+        assert_eq!(Post::search("crabonera").keys().await?, [carbonara.id]);
+        assert!(Post::search("crabonerra").keys().await?.is_empty());
+        assert_eq!(Post::search("raemn").keys().await?, [ramen.id]);
+        assert!(Post::search("rmen").keys().await?.is_empty());
+        // ...but never in the first letter...
+        assert!(Post::search("famen").keys().await?.is_empty());
+        // ...and the last word, a prefix, may hold them too...
+        assert_eq!(Post::search("weekngh").keys().await?, [ramen.id]);
+        // ...while a word spelled as searched ranks first.
+        assert_eq!(Post::search("house").keys().await?, [house.id, horse.id]);
+        assert_eq!(Post::search("horse").keys().await?, [horse.id, house.id]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn queued_syncs_index_through_jobs() -> laravel::Result<()> {
     let storage = Storage::new();
     let app = configure(&storage)

@@ -19,6 +19,20 @@ const K1: f32 = 1.2;
 /// BM25's length normalization.
 const B: f32 = 0.75;
 
+/// How much each typo scales a word's score, so a word spelled as searched ranks above one it
+/// takes a typo to reach.
+const TYPO: f32 = 0.25;
+
+/// How many typos a query word of `length` letters may hold to match: none below 5 letters, one
+/// below 9, and two from 9, as Meilisearch allows by default.
+fn typos_allowed(length: usize) -> u32 {
+    match length {
+        0..5 => 0,
+        5..9 => 1,
+        _ => 2,
+    }
+}
+
 /// The lowercase words of `text`: runs of letters and digits. A word that is already lowercase
 /// is borrowed.
 fn words(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
@@ -310,15 +324,11 @@ impl TextIndex {
         self.lengths.len() / self.fields.len().max(1)
     }
 
-    /// How many documents hold `word`.
-    fn frequency(&self, word: &str) -> u32 {
-        self.ids
-            .get(word)
-            .map_or(0, |id| self.frequencies[*id as usize])
-    }
-
     /// The IDs and names of the words that start with `prefix` and that a document holds.
-    fn prefixed<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (u32, &'a str)> + 'a {
+    fn prefixed<'a, 'p>(
+        &'a self,
+        prefix: &'p str,
+    ) -> impl Iterator<Item = (u32, &'a str)> + use<'a, 'p> {
         let start = self
             .sorted
             .partition_point(|id| *self.names[*id as usize] < *prefix);
@@ -327,6 +337,131 @@ impl TextIndex {
             .map(|id| (*id, &*self.names[*id as usize]))
             .take_while(move |(_, name)| name.starts_with(prefix))
             .filter(|(id, _)| self.frequencies[*id as usize] > 0)
+    }
+
+    /// The IDs and names of the words that a document holds and that match `word` with at most
+    /// [`typos_allowed`] typos, or that start with such a match when `prefix` is set, with how
+    /// many typos each takes.
+    ///
+    /// A typo is a letter added, removed, changed, or swapped with the next one, and the first
+    /// letter must be right. The words are sorted, so each word reuses the distances of the
+    /// letters it shares with the one before, and once a run of letters is too far from `word`,
+    /// every word that starts with them is skipped.
+    fn similar<'a>(&'a self, word: &str, prefix: bool) -> Vec<(u32, &'a str, u32)> {
+        let query: Vec<char> = word.chars().collect();
+        let allowed = typos_allowed(query.len());
+        if allowed == 0 {
+            if prefix {
+                return self
+                    .prefixed(word)
+                    .map(|(id, name)| (id, name, 0))
+                    .collect();
+            }
+            return self
+                .ids
+                .get_key_value(word)
+                .filter(|(_, id)| self.frequencies[**id as usize] > 0)
+                .map(|(name, id)| (*id, &**name, 0))
+                .into_iter()
+                .collect();
+        }
+
+        let Some(first) = query.first() else {
+            return Vec::new();
+        };
+        let mut buffer = [0; 4];
+        let first = &*first.encode_utf8(&mut buffer);
+        let mut at = self
+            .sorted
+            .partition_point(|id| *self.names[*id as usize] < *first);
+
+        // `rows[depth * width + j]` is the distance from the word's first `depth` letters to the
+        // query's first `j`...
+        let width = query.len() + 1;
+        let mut rows: Vec<u32> = (0..width as u32).collect();
+        let mut previous: Vec<char> = Vec::new();
+        let mut letters: Vec<char> = Vec::new();
+        let mut found = Vec::new();
+        while let Some(id) = self.sorted.get(at) {
+            let name = &*self.names[*id as usize];
+            if !name.starts_with(first) {
+                break;
+            }
+            letters.clear();
+            letters.extend(name.chars());
+            // A whole word longer or shorter than `word` by more than the typos can't match...
+            if !prefix && letters.len().abs_diff(query.len()) > allowed as usize {
+                at += 1;
+                continue;
+            }
+            let shared = previous
+                .iter()
+                .zip(&letters)
+                .take_while(|(left, right)| left == right)
+                .count()
+                .min(rows.len() / width - 1);
+            rows.truncate((shared + 1) * width);
+
+            let mut pruned = None;
+            for depth in shared + 1..=letters.len() {
+                let letter = letters[depth - 1];
+                let above = (depth - 1) * width;
+                rows.push(depth as u32);
+                let mut closest = depth as u32;
+                for j in 1..width {
+                    let mut distance = (rows[above + j] + 1)
+                        .min(rows[above + width + j - 1] + 1)
+                        .min(rows[above + j - 1] + u32::from(letter != query[j - 1]));
+                    if depth > 1
+                        && j > 1
+                        && letter == query[j - 2]
+                        && letters[depth - 2] == query[j - 1]
+                    {
+                        distance = distance.min(rows[above - width + j - 2] + 1);
+                    }
+                    rows.push(distance);
+                    closest = closest.min(distance);
+                }
+                if closest > allowed {
+                    pruned = Some(depth);
+                    break;
+                }
+            }
+            std::mem::swap(&mut previous, &mut letters);
+
+            let typos = if prefix {
+                // ...where a word matches if one of its starts does...
+                rows.chunks(width)
+                    .map(|row| row[width - 1])
+                    .min()
+                    .unwrap_or(u32::MAX)
+            } else {
+                rows[rows.len() - 1]
+            };
+            let end = match pruned {
+                // ...and the words that start with letters too far from `word` take only more
+                // typos past them, so they all match as this one does, or none does...
+                Some(depth) => {
+                    let bytes: usize = previous[..depth]
+                        .iter()
+                        .map(|letter| letter.len_utf8())
+                        .sum();
+                    let start = &name[..bytes];
+                    at + self.sorted[at..]
+                        .partition_point(|id| self.names[*id as usize].starts_with(start))
+                }
+                None => at + 1,
+            };
+            if typos <= allowed && (prefix || pruned.is_none()) {
+                for id in &self.sorted[at..end] {
+                    if self.frequencies[*id as usize] > 0 {
+                        found.push((*id, &*self.names[*id as usize], typos));
+                    }
+                }
+            }
+            at = end;
+        }
+        found
     }
 
     /// The slots with one of the words, each scored by its best one.
@@ -481,16 +616,17 @@ struct Stats<'a> {
 }
 
 /// The slots of each index that hold every word of `terms`, the last word as a prefix of one of
-/// theirs, with their BM25 scores, in slot order. Terms without a word match nothing.
+/// theirs, allowing [`typos_allowed`] typos in each, with their BM25 scores, in slot order. Terms
+/// without a word match nothing.
 ///
 /// The indexes are built for the same fields, in the order of `weights`. Their documents count
 /// together, so a document scores the same whichever index holds it.
 pub(crate) fn search(indexes: &[&TextIndex], terms: &str, weights: &[f32]) -> Vec<Vec<(u32, f32)>> {
     let nothing = || vec![Vec::new(); indexes.len()];
     let query: Vec<Cow<'_, str>> = words(terms).collect();
-    let Some((last, exact)) = query.split_last() else {
+    if query.is_empty() {
         return nothing();
-    };
+    }
     let documents: u32 = indexes.iter().map(|index| index.documents).sum();
     if documents == 0 {
         return nothing();
@@ -510,39 +646,47 @@ pub(crate) fn search(indexes: &[&TextIndex], terms: &str, weights: &[f32]) -> Ve
         weights,
     };
 
-    let mut exact_idfs = Vec::with_capacity(exact.len());
-    for word in exact {
-        let frequency: u32 = indexes.iter().map(|index| index.frequency(word)).sum();
-        if frequency == 0 {
+    // Each query word's matches in each index, and each matching word's documents and typos
+    // across them, so a word scores the same whichever index holds it...
+    let mut matches = Vec::with_capacity(query.len());
+    let mut totals = Vec::with_capacity(query.len());
+    for (position, word) in query.iter().enumerate() {
+        let prefix = position == query.len() - 1;
+        let found: Vec<Vec<(u32, &str, u32)>> = indexes
+            .iter()
+            .map(|index| index.similar(word, prefix))
+            .collect();
+        let mut total: HashMap<&str, (u32, u32)> = HashMap::new();
+        for (index, found) in indexes.iter().zip(&found) {
+            for (id, name, typos) in found {
+                total.entry(name).or_insert((0, *typos)).0 += index.frequencies[*id as usize];
+            }
+        }
+        if total.is_empty() {
             return nothing();
         }
-        exact_idfs.push(idf(frequency));
-    }
-    let mut prefixed: HashMap<&str, u32> = HashMap::new();
-    for index in indexes {
-        for (id, name) in index.prefixed(last) {
-            *prefixed.entry(name).or_default() += index.frequencies[id as usize];
-        }
-    }
-    if prefixed.is_empty() {
-        return nothing();
+        matches.push(found);
+        totals.push(total);
     }
 
     indexes
         .iter()
-        .map(|index| {
+        .enumerate()
+        .map(|(position, index)| {
             let mut lists = Vec::with_capacity(query.len());
-            for (word, idf) in exact.iter().zip(&exact_idfs) {
-                let Some(id) = index.ids.get(word.as_ref()) else {
+            for (found, total) in matches.iter().zip(&totals) {
+                let words: Vec<(u32, f32)> = found[position]
+                    .iter()
+                    .map(|(id, name, typos)| {
+                        let (frequency, _) = total[name];
+                        (*id, idf(frequency) * TYPO.powi(*typos as i32))
+                    })
+                    .collect();
+                if words.is_empty() {
                     return Vec::new();
-                };
-                lists.push(index.scores(*id, *idf, &stats).collect::<Vec<_>>());
+                }
+                lists.push(index.best(&words, &stats));
             }
-            let words: Vec<(u32, f32)> = index
-                .prefixed(last)
-                .map(|(id, name)| (id, idf(prefixed[name])))
-                .collect();
-            lists.push(index.best(&words, &stats));
 
             lists.sort_by_key(Vec::len);
             let mut lists = lists.into_iter();
