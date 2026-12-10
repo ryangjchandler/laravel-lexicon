@@ -10,6 +10,10 @@ ROWS=10000 QUERIES=20 WORKLOADS=text bench/run.sh lexicon
 
 You need Docker, `systemd-run`, sudo, `uv`, and about 3 GB of disk. The first run downloads Qdrant's [DBpedia dataset](https://huggingface.co/datasets/Qdrant/dbpedia-entities-openai3-text-embedding-3-small-1536-100K) of 100,000 Wikipedia abstracts with OpenAI `text-embedding-3-small` embeddings (1.6 GB), and `prepare.sh` converts it into `data/dbpedia`. Each run writes its database, Lexicon's index, `run.json`, `results.jsonl`, and `results.md` to `data/runs/`, which Git ignores. Set `BENCHMARKS=BENCHMARKS.md` to copy the report there too.
 
+## The report
+
+The report opens with an overview table of the numbers that matter most for each engine: import throughput, p50 latency for word, filtered and sorted, semantic, and hybrid searches, recall@10, memory, and cold start. A number the run couldn't produce shows why, such as `OOM at 512 MiB` or the rows an import reached before its timeout. The full tables follow it.
+
 ## Every result names its commit
 
 `run.json` records the Lexicon commit, the machine, and each engine's version, image, and limits, and the report opens with them. The commit is `HEAD`, marked as having uncommitted changes when any file outside `bench/` and `BENCHMARKS.md` differs from it. Each result line carries the commit too: adding to an earlier run's directory from another commit fails, and so does a report whose results name two commits. To compare commits, run each into its own directory.
