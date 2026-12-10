@@ -6,8 +6,8 @@
 //! can't replace a newer one, so applying writes in any order, or twice, ends in the same state.
 
 use std::cmp::Ordering;
-use std::collections::hash_map::Entry as Slot;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 use laravel::search::{Filter, Index, Operator, Ranking, Search, Sort};
@@ -15,16 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use ulid::Ulid;
 
+use super::column::Value;
 use super::segment::{Schema, Segment};
-use super::text::{self, TextIndex};
+use super::text::{self, FxHasher, TextIndex};
 
 /// How many results a search returns without `limit`, as the framework's engines do.
 const DEFAULT_LIMIT: u64 = 1000;
 
 /// The source number of the memtable, after every segment's.
 const MEMTABLE: u32 = u32::MAX;
-
-static NULL: Json = Json::Null;
 
 /// A document as Lexicon stores it: its key, its marked fields, and the version that wrote it.
 /// A deleted document keeps its version without fields, so an older write can't bring it back.
@@ -68,13 +67,41 @@ pub(crate) struct Collection {
     memtable: Vec<Option<Entry>>,
     free: Vec<u32>,
     text: TextIndex,
-    latest: HashMap<String, Location>,
+    latest: Latest,
     flushed: Option<Ulid>,
 }
 
-/// The identity of a key in the collection: its JSON, so `5` and `"5"` stay apart.
-fn id(key: &Json) -> String {
-    key.to_string()
+/// Where each key's newest copy is. Most keys are integers, which take a fraction of the memory
+/// of their text; any other key is its JSON, so `5` and `"5"` stay apart.
+#[derive(Default)]
+struct Latest {
+    ints: HashMap<i64, Location, BuildHasherDefault<FxHasher>>,
+    others: HashMap<String, Location>,
+}
+
+impl Latest {
+    fn get(&self, key: Value<'_>) -> Option<Location> {
+        match key {
+            Value::Int(key) => self.ints.get(&key).copied(),
+            other => self.others.get(&other.to_json().to_string()).copied(),
+        }
+    }
+
+    fn insert(&mut self, key: Value<'_>, location: Location) {
+        match key {
+            Value::Int(key) => self.ints.insert(key, location),
+            other => self.others.insert(other.to_json().to_string(), location),
+        };
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ints.is_empty() && self.others.is_empty()
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Location) -> bool) {
+        self.ints.retain(|_, location| keep(location));
+        self.others.retain(|_, location| keep(location));
+    }
 }
 
 /// Where a search reads a field it filters or orders by.
@@ -93,24 +120,26 @@ enum Doc<'a> {
 }
 
 impl<'a> Doc<'a> {
-    fn value(&self, field: Field, schema: &'a Schema) -> &'a Json {
+    fn value(&self, field: Field, schema: &'a Schema) -> Value<'a> {
         match (*self, field) {
-            (Doc::Memtable(key, _), Field::Key) => key,
-            (Doc::Memtable(_, fields), Field::Column(column)) => {
-                fields.get(&schema.columns[column]).unwrap_or(&NULL)
+            (Doc::Memtable(key, _), Field::Key) => Value::of(key),
+            (Doc::Memtable(_, fields), Field::Column(column)) => fields
+                .get(&schema.columns[column])
+                .map_or(Value::Null, Value::of),
+            (Doc::Segment(segment, slot), Field::Key) => segment.keys.get(slot),
+            (Doc::Segment(segment, slot), Field::Column(column)) => {
+                segment.columns[column].get(slot)
             }
-            (Doc::Segment(segment, slot), Field::Key) => &segment.keys[slot],
-            (Doc::Segment(segment, slot), Field::Column(column)) => &segment.columns[column][slot],
-            (_, Field::Missing) => &NULL,
+            (_, Field::Missing) => Value::Null,
         }
     }
 }
 
 /// A document that a search found, with the values it orders by.
 struct Hit<'a> {
-    key: &'a Json,
+    key: Value<'a>,
     score: f32,
-    values: Vec<&'a Json>,
+    values: Vec<Value<'a>>,
     sorts: &'a [Sort],
 }
 
@@ -122,30 +151,29 @@ impl Collection {
             .iter()
             .map(|segment| vec![false; segment.len()])
             .collect();
-        let mut latest: HashMap<String, Location> =
-            HashMap::with_capacity(segments.iter().map(|segment| segment.len()).sum());
+        let mut latest = Latest::default();
+        latest
+            .ints
+            .reserve(segments.iter().map(|segment| segment.len()).sum());
         for (source, segment) in segments.iter().enumerate() {
             for (slot, version) in segment.versions.iter().enumerate() {
                 if flushed.is_some_and(|flushed| *version <= flushed) {
                     continue;
                 }
-                let location = Location {
-                    source: source as u32,
-                    slot: slot as u32,
-                    version: *version,
-                };
-                match latest.entry(id(&segment.keys[slot])) {
-                    Slot::Occupied(mut current) => {
-                        if current.get().version >= *version {
-                            continue;
-                        }
-                        let older = current.insert(location);
-                        live[older.source as usize][older.slot as usize] = false;
-                    }
-                    Slot::Vacant(vacant) => {
-                        vacant.insert(location);
-                    }
+                let key = segment.keys.get(slot);
+                match latest.get(key) {
+                    Some(current) if current.version >= *version => continue,
+                    Some(older) => live[older.source as usize][older.slot as usize] = false,
+                    None => {}
                 }
+                latest.insert(
+                    key,
+                    Location {
+                        source: source as u32,
+                        slot: slot as u32,
+                        version: *version,
+                    },
+                );
                 live[source][slot] = true;
             }
         }
@@ -201,8 +229,7 @@ impl Collection {
         if self.flushed.is_some_and(|flushed| entry.version <= flushed) {
             return;
         }
-        let id = id(&entry.key);
-        let slot = match self.latest.get(&id).copied() {
+        let slot = match self.latest.get(Value::of(&entry.key)) {
             Some(current) if current.version >= entry.version => return,
             Some(Location {
                 source: MEMTABLE,
@@ -222,7 +249,7 @@ impl Collection {
             self.text.insert(slot, fields);
         }
         self.latest.insert(
-            id,
+            Value::of(&entry.key),
             Location {
                 source: MEMTABLE,
                 slot,
@@ -253,7 +280,7 @@ impl Collection {
             live,
             ..
         } = self;
-        latest.retain(|_, location| {
+        latest.retain(|location| {
             if location.version > version {
                 return true;
             }
@@ -352,7 +379,7 @@ impl Collection {
         // and without allocating...
         let mut total = 0_u64;
         let mut best: BinaryHeap<Hit<'_>> = BinaryHeap::with_capacity(end.min(4096) + 1);
-        let mut scratch: Vec<&Json> = Vec::with_capacity(sorts.len());
+        let mut scratch: Vec<Value<'_>> = Vec::with_capacity(sorts.len());
         let mut consider = |source: u32, slot: u32, score: f32| {
             let Some(document) = document(source, slot) else {
                 return;
@@ -419,11 +446,11 @@ impl Collection {
 
         let found = best.into_sorted_vec();
         let page = found.get(offset..).unwrap_or_default();
-        let keys = page.iter().map(|hit| hit.key.clone()).collect();
+        let keys = page.iter().map(|hit| hit.key.to_json()).collect();
         let raw = json!({
             "hits": page
                 .iter()
-                .map(|hit| json!({ "key": hit.key, "score": hit.score }))
+                .map(|hit| json!({ "key": hit.key.to_json(), "score": hit.score }))
                 .collect::<Vec<_>>(),
             "total": total,
         });
@@ -440,7 +467,7 @@ impl Hit<'_> {
             .iter()
             .zip(self.values.iter().zip(&other.values))
             .map(|(sort, (left, right))| {
-                let ordering = compare(left, right);
+                let ordering = left.cmp(*right);
                 if sort.descending {
                     ordering.reverse()
                 } else {
@@ -450,7 +477,7 @@ impl Hit<'_> {
             .find(|ordering| ordering.is_ne())
             .unwrap_or(Ordering::Equal)
             .then_with(|| other.score.total_cmp(&self.score))
-            .then_with(|| compare(other.key, self.key))
+            .then_with(|| other.key.cmp(self.key))
     }
 }
 
@@ -507,11 +534,12 @@ pub(crate) fn weights(index: &Index, search: &Search) -> laravel::Result<Vec<f32
     Ok(weights)
 }
 
-fn passes(filter: &Filter, value: &Json) -> bool {
-    let equals = |other: &Json| compare(value, other).is_eq();
+fn passes(filter: &Filter, value: Value<'_>) -> bool {
+    let target = Value::of(&filter.value);
+    let equals = |other: &Json| value.cmp(Value::of(other)).is_eq();
     // A comparison with `null` matches nothing, as SQL's does, except `eq` and `ne`...
     let ordered = |test: fn(Ordering) -> bool| {
-        !value.is_null() && !filter.value.is_null() && test(compare(value, &filter.value))
+        !value.is_null() && !target.is_null() && test(value.cmp(target))
     };
     match filter.operator {
         Operator::Eq => equals(&filter.value),
@@ -529,37 +557,5 @@ fn passes(filter: &Filter, value: &Json) -> bool {
             .as_array()
             .is_none_or(|values| !values.iter().any(equals)),
         _ => false,
-    }
-}
-
-/// Order JSON values: `null` first, then booleans, numbers, and text, each by value. Numbers
-/// compare by value whatever their representation, so `5` equals `5.0`.
-pub(crate) fn compare(left: &Json, right: &Json) -> Ordering {
-    fn rank(value: &Json) -> u8 {
-        match value {
-            Json::Null => 0,
-            Json::Bool(_) => 1,
-            Json::Number(_) => 2,
-            Json::String(_) => 3,
-            Json::Array(_) => 4,
-            Json::Object(_) => 5,
-        }
-    }
-
-    match (left, right) {
-        (Json::Bool(left), Json::Bool(right)) => left.cmp(right),
-        (Json::Number(left), Json::Number(right)) => match (left.as_i64(), right.as_i64()) {
-            (Some(left), Some(right)) => left.cmp(&right),
-            _ => match (left.as_u64(), right.as_u64()) {
-                (Some(left), Some(right)) => left.cmp(&right),
-                _ => {
-                    let left = left.as_f64().unwrap_or(f64::NAN);
-                    let right = right.as_f64().unwrap_or(f64::NAN);
-                    left.total_cmp(&right)
-                }
-            },
-        },
-        (Json::String(left), Json::String(right)) => left.cmp(right),
-        _ => rank(left).cmp(&rank(right)),
     }
 }

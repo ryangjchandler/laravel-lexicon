@@ -18,6 +18,7 @@ use ulid::Ulid;
 
 use super::codec::{Reader, Writer, corrupt, crc32};
 use super::collection::Entry;
+use super::column::Column;
 use super::text::{TOKENIZER, TextIndex};
 
 const MAGIC: &[u8; 8] = b"LEXICON\0";
@@ -63,44 +64,45 @@ impl Schema {
 pub(crate) struct Segment {
     pub schema: Schema,
     pub tokenizer: u16,
-    pub keys: Vec<Json>,
+    pub keys: Column,
     pub versions: Vec<Ulid>,
     /// Whether each slot holds a deletion rather than a document.
     pub deleted: Vec<bool>,
     pub text: TextIndex,
     /// The values of each of the schema's columns, by slot.
-    pub columns: Vec<Vec<Json>>,
+    pub columns: Vec<Column>,
 }
 
 /// Builds a segment one entry at a time, so a merge needn't hold every document at once.
 pub(crate) struct Builder {
-    segment: Segment,
+    schema: Schema,
+    keys: Vec<Json>,
+    versions: Vec<Ulid>,
+    deleted: Vec<bool>,
+    text: TextIndex,
+    columns: Vec<Vec<Json>>,
 }
 
 impl Builder {
     pub(crate) fn new(schema: &Schema) -> Self {
         Self {
-            segment: Segment {
-                schema: schema.clone(),
-                tokenizer: TOKENIZER,
-                keys: Vec::new(),
-                versions: Vec::new(),
-                deleted: Vec::new(),
-                text: TextIndex::sealed(schema.text.clone()),
-                columns: vec![Vec::new(); schema.columns.len()],
-            },
+            schema: schema.clone(),
+            keys: Vec::new(),
+            versions: Vec::new(),
+            deleted: Vec::new(),
+            text: TextIndex::sealed(schema.text.clone()),
+            columns: vec![Vec::new(); schema.columns.len()],
         }
     }
 
     /// Add `entry` at the next slot.
     pub(crate) fn push(&mut self, entry: &Entry) {
-        let segment = &mut self.segment;
-        let slot = u32::try_from(segment.keys.len()).unwrap_or(u32::MAX);
+        let slot = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
         // A deletion has no text, so the word index never holds its slot...
         if let Some(fields) = &entry.fields {
-            segment.text.insert(slot, fields);
+            self.text.insert(slot, fields);
         }
-        for (column, name) in segment.columns.iter_mut().zip(&segment.schema.columns) {
+        for (column, name) in self.columns.iter_mut().zip(&self.schema.columns) {
             let value = entry
                 .fields
                 .as_ref()
@@ -109,19 +111,27 @@ impl Builder {
                 .unwrap_or(Json::Null);
             column.push(value);
         }
-        segment.keys.push(entry.key.clone());
-        segment.versions.push(entry.version);
-        segment.deleted.push(entry.fields.is_none());
+        self.keys.push(entry.key.clone());
+        self.versions.push(entry.version);
+        self.deleted.push(entry.fields.is_none());
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.segment.keys.is_empty()
+        self.keys.is_empty()
     }
 
     pub(crate) fn finish(mut self) -> Segment {
-        self.segment.text.sort();
-        self.segment.text.pack();
-        self.segment
+        self.text.sort();
+        self.text.pack();
+        Segment {
+            schema: self.schema,
+            tokenizer: TOKENIZER,
+            keys: Column::new(self.keys),
+            versions: self.versions,
+            deleted: self.deleted,
+            text: self.text,
+            columns: self.columns.into_iter().map(Column::new).collect(),
+        }
     }
 }
 
@@ -152,9 +162,9 @@ impl Segment {
         let schema = serde_json::to_vec(&self.schema)?;
         section(SCHEMA, &|body| body.0.extend_from_slice(&schema));
         section(KEYS, &|body| {
-            body.varint(self.keys.len() as u64);
-            for key in &self.keys {
-                body.json(key);
+            body.varint(self.len() as u64);
+            for slot in 0..self.len() {
+                body.json(&self.keys.get(slot).to_json());
             }
         });
         section(VERSIONS, &|body| {
@@ -166,8 +176,8 @@ impl Segment {
         section(TEXT, &|body| self.text.encode(body));
         section(COLUMNS, &|body| {
             for column in &self.columns {
-                for value in column {
-                    body.json(value);
+                for slot in 0..self.len() {
+                    body.json(&column.get(slot).to_json());
                 }
             }
         });
@@ -210,7 +220,7 @@ impl Segment {
                     for _ in 0..count {
                         read.push(section.json()?);
                     }
-                    keys = Some(read);
+                    keys = Some(Column::new(read));
                 }
                 VERSIONS => versions = Some(section),
                 TEXT => text = Some(section),
@@ -245,7 +255,7 @@ impl Segment {
             for _ in 0..slots {
                 column.push(columns_input.json()?);
             }
-            columns.push(column);
+            columns.push(Column::new(column));
         }
 
         Ok(Self {

@@ -17,6 +17,7 @@
 
 mod codec;
 mod collection;
+mod column;
 mod segment;
 mod text;
 

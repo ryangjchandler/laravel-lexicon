@@ -199,60 +199,80 @@ async fn updates_and_deletes_reach_the_index() -> laravel::Result<()> {
 #[laravel::test]
 async fn searches_filter_and_order_with_terms() -> laravel::Result<()> {
     let storage = Storage::new();
-    let app = configure(&storage).create();
-    app.scope(async || {
-        let popular = post("Pasta night", "", "pasta", 300).await?;
-        let quiet = post("Pasta for one", "", "pasta", 20).await?;
-        let soup = post("Pasta soup", "", "soup", 900).await?;
-        let draft = create!(Post {
-            title: "Pasta draft",
-            body: "",
-            category: "pasta",
-            views: 5000,
-            published: false,
+    let app = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "4")
+        .create();
+    let ids = app
+        .scope(async || {
+            let popular = post("Pasta night", "", "pasta", 300).await?;
+            let quiet = post("Pasta for one", "", "pasta", 20).await?;
+            let soup = post("Pasta soup", "", "soup", 900).await?;
+            let draft = create!(Post {
+                title: "Pasta draft",
+                body: "",
+                category: "pasta",
+                views: 5000,
+                published: false,
+            })
+            .await?;
+            Ok::<_, laravel::Error>([popular.id, quiet.id, soup.id, draft.id])
         })
         .await?;
 
-        // Turbopuffer refuses an order with terms; Lexicon orders the matches...
-        assert_eq!(
-            Post::search("pasta")
-                .order_by(Post::views.desc())
-                .keys()
-                .await?,
-            [draft.id, soup.id, popular.id, quiet.id]
-        );
-        assert_eq!(
-            Post::search("pasta")
-                .filter(Post::published.eq(true))
-                .filter(Post::category.eq("pasta"))
-                .order_by(Post::views.asc())
-                .keys()
-                .await?,
-            [quiet.id, popular.id]
-        );
-        assert_eq!(
-            Post::search("pasta")
-                .filter(Post::views.ge(300))
-                .filter(Post::category.is_in(["soup", "pasta"]))
-                .filter(Post::id.ne(draft.id))
-                .order_by(Post::views.desc())
-                .keys()
-                .await?,
-            [soup.id, popular.id]
-        );
-        // Blank terms match every document...
-        assert_eq!(
-            Post::search("")
-                .order_by(Post::views.asc())
-                .keys()
-                .await?
-                .len(),
-            4
-        );
+    // The same searches from the memtable, then from a segment's typed columns...
+    app.scope(async || assert_filters_and_orders(ids).await)
+        .await?;
+    app.tick("lexicon-refresh").await?;
+    assert_eq!(manifest(&storage)["segments"].as_array().unwrap().len(), 1);
+    configure(&storage)
+        .create()
+        .scope(async || assert_filters_and_orders(ids).await)
+        .await
+}
 
-        Ok(())
-    })
-    .await
+async fn assert_filters_and_orders([popular, quiet, soup, draft]: [i64; 4]) -> laravel::Result<()> {
+    // Turbopuffer refuses an order with terms; Lexicon orders the matches...
+    assert_eq!(
+        Post::search("pasta")
+            .order_by(Post::views.desc())
+            .keys()
+            .await?,
+        [draft, soup, popular, quiet]
+    );
+    assert_eq!(
+        Post::search("pasta")
+            .filter(Post::published.eq(true))
+            .filter(Post::category.eq("pasta"))
+            .order_by(Post::views.asc())
+            .keys()
+            .await?,
+        [quiet, popular]
+    );
+    assert_eq!(
+        Post::search("pasta")
+            .filter(Post::views.ge(300))
+            .filter(Post::category.is_in(["soup", "pasta"]))
+            .filter(Post::id.ne(draft))
+            .order_by(Post::views.desc())
+            .keys()
+            .await?,
+        [soup, popular]
+    );
+    assert_eq!(
+        Post::search("pasta")
+            .filter(Post::category.ne("pasta"))
+            .filter(Post::published.ne(false))
+            .keys()
+            .await?,
+        [soup]
+    );
+    // Blank terms match every document...
+    assert_eq!(
+        Post::search("").order_by(Post::views.asc()).keys().await?,
+        [quiet, popular, soup, draft]
+    );
+
+    Ok(())
 }
 
 #[laravel::test]

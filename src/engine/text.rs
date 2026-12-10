@@ -37,7 +37,7 @@ fn words(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
 /// an index looks up for every word of every document. Words come from the application's own
 /// rows, so the index needn't resist collisions crafted by an attacker...
 #[derive(Default)]
-struct FxHasher(u64);
+pub(crate) struct FxHasher(u64);
 
 impl Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
