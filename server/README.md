@@ -6,9 +6,15 @@ Run one server per storage location. Two servers may share one briefly, such as 
 
 ## Running it
 
+Each [release](https://github.com/ryangjchandler/laravel-lexicon/releases) has a prebuilt `lexicon-server` for Linux on x86_64 and arm64, which needs glibc 2.28 or newer, and for macOS on Apple silicon and Intel. Each archive comes with a `.sha256` checksum.
+
 ```shell
-LEXICON_STORAGE=s3://my-bucket/search LEXICON_KEY=secret cargo run --release -p lexicon-server
+curl -LO https://github.com/ryangjchandler/laravel-lexicon/releases/download/v0.6.0/lexicon-server-v0.6.0-x86_64-unknown-linux-gnu.tar.gz
+tar xzf lexicon-server-v0.6.0-x86_64-unknown-linux-gnu.tar.gz
+LEXICON_STORAGE=s3://my-bucket/search LEXICON_KEY=secret ./lexicon-server-v0.6.0-x86_64-unknown-linux-gnu/lexicon-server
 ```
+
+Or build and run it from this repository with `cargo run --release -p lexicon-server`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

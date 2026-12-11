@@ -1,0 +1,87 @@
+name: Release binaries
+
+# Builds lexicon-server for Linux and macOS and attaches the archives to a GitHub release when
+# it's published. To attach them to an existing release, run it from the Actions tab or with
+# `gh workflow run release.yml -f tag=v0.6.0`.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, such as v0.6.0
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds link against glibc 2.28, so they run on Debian 10, Ubuntu 18.10, RHEL 8,
+          # and newer. glibc rather than musl keeps its faster allocator and `malloc_trim`.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, zig: true, smoke: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, zig: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, smoke: true }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - uses: astral-sh/setup-uv@v6
+        if: matrix.zig
+      - uses: taiki-e/install-action@v2
+        if: matrix.zig
+        with:
+          tool: cargo-zigbuild
+      - name: Build with zig
+        if: matrix.zig
+        run: |
+          uv tool install ziglang
+          ln -sf "$(uv tool dir --bin)/python-zig" "$(uv tool dir --bin)/zig"
+          export PATH="$(uv tool dir --bin):$PATH"
+          cargo zigbuild --release -p lexicon-server --target ${{ matrix.target }}.2.28
+
+      - name: Build
+        if: ${{ !matrix.zig }}
+        run: cargo build --release -p lexicon-server --target ${{ matrix.target }}
+
+      - name: Check that it starts
+        if: matrix.smoke
+        run: |
+          LEXICON_STORAGE=memory:// LEXICON_LISTEN=127.0.0.1:7700 \
+            target/${{ matrix.target }}/release/lexicon-server &
+          for _ in $(seq 1 20); do
+            curl -sf http://127.0.0.1:7700/health && exit 0
+            sleep 0.5
+          done
+          exit 1
+
+      - name: Package
+        run: |
+          name="lexicon-server-$TAG-${{ matrix.target }}"
+          mkdir "$name"
+          cp target/${{ matrix.target }}/release/lexicon-server LICENSE.md server/README.md "$name/"
+          tar czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
