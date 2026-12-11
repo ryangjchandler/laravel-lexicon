@@ -10,6 +10,7 @@
 //! A server holds apps, each a namespace of indexes with its own keys, stored as
 //! `{path}/apps/{app}.json` and `{path}/indexes/{app}/`. See [`apps`](crate::Record).
 
+pub mod agent;
 mod api;
 mod apps;
 mod host;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use lexicon_engine::{Lexicon, Options, Result};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 pub use api::{FieldSettings, Settings};
@@ -57,6 +59,9 @@ impl Default for Config {
 pub struct Server {
     pub router: Router,
     pub tasks: TaskTracker,
+    /// Cancel it when the server starts to stop, which ends agents' change streams so the
+    /// server's graceful shutdown doesn't wait for them.
+    pub stopping: CancellationToken,
     apps: Arc<apps::Apps>,
 }
 
@@ -72,11 +77,13 @@ impl Server {
             tasks.clone(),
             config.key,
         ));
-        let router = api::router(Arc::clone(&apps), storage, config.writer);
+        let stopping = CancellationToken::new();
+        let router = api::router(Arc::clone(&apps), storage, config.writer, stopping.clone());
 
         Self {
             router,
             tasks,
+            stopping,
             apps,
         }
     }

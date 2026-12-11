@@ -17,6 +17,9 @@ use serde_json::{Map, Value, json};
 
 use crate::apps::{App, Apps, Refused};
 use crate::storage::ObjectStorage;
+use futures_util::stream;
+use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 
 /// The largest request body: 500 documents with 1,536-dimension embeddings take about 8 MiB.
 const BODY_LIMIT: usize = 64 << 20;
@@ -24,6 +27,8 @@ const BODY_LIMIT: usize = 64 << 20;
 struct Inner {
     apps: Arc<Apps>,
     storage: ObjectStorage,
+    /// Cancelled when the server stops, which ends agents' change streams.
+    stopping: CancellationToken,
 }
 
 pub(crate) struct Loaded {
@@ -36,12 +41,22 @@ pub(crate) struct Loaded {
 struct Scope {
     app: Arc<App>,
     storage: ObjectStorage,
+    stopping: CancellationToken,
 }
 
 type Shared = Extension<Scope>;
 
-pub(crate) fn router(apps: Arc<Apps>, storage: ObjectStorage, writer: bool) -> Router {
-    let state = Arc::new(Inner { apps, storage });
+pub(crate) fn router(
+    apps: Arc<Apps>,
+    storage: ObjectStorage,
+    writer: bool,
+    stopping: CancellationToken,
+) -> Router {
+    let state = Arc::new(Inner {
+        apps,
+        storage,
+        stopping,
+    });
     // A writer serves only what it can do without loading an index...
     let api = if writer {
         Router::new()
@@ -51,6 +66,7 @@ pub(crate) fn router(apps: Arc<Apps>, storage: ObjectStorage, writer: bool) -> R
                 get(get_settings).put(put_settings).delete(only_on_server),
             )
             .route("/indexes/{name}/search", post(only_on_server))
+            .route("/changes", get(only_on_server))
     } else {
         Router::new()
             .route("/indexes", get(indexes))
@@ -59,6 +75,7 @@ pub(crate) fn router(apps: Arc<Apps>, storage: ObjectStorage, writer: bool) -> R
                 get(get_settings).put(put_settings).delete(delete_index),
             )
             .route("/indexes/{name}/search", post(search))
+            .route("/changes", get(changes))
     };
     let api = api
         .route("/indexes/{name}/documents", post(upsert).delete(flush))
@@ -213,6 +230,7 @@ async fn authorize(State(state): State<Arc<Inner>>, mut request: Request, next: 
             request.extensions_mut().insert(Scope {
                 app,
                 storage: state.storage.clone(),
+                stopping: state.stopping.clone(),
             });
             next.run(request).await
         }
@@ -290,6 +308,47 @@ async fn health() -> Json<Value> {
     }))
 }
 
+/// How often a change stream sends a line with no change, so an agent can tell the server is
+/// still there.
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `GET /changes`: a stream of the app's index changes, for an agent's cache. Each line is JSON:
+/// `{"hello": true}` once the stream is live, `{"index": "posts"}` when an index's search results
+/// may have changed, `{"reset": true}` when changes were missed, so every cached result is stale,
+/// and `{}` as a heartbeat.
+async fn changes(Extension(state): Shared) -> Response {
+    let receiver = state.app.changes.subscribe();
+    let mut heartbeat = tokio::time::interval(HEARTBEAT);
+    heartbeat.reset();
+    let lines = stream::unfold(
+        (Some(receiver), heartbeat, state.stopping, true),
+        |(receiver, mut heartbeat, stopping, hello)| async move {
+            let mut receiver = receiver?;
+            let line = if hello {
+                json!({ "hello": true })
+            } else {
+                tokio::select! {
+                    () = stopping.cancelled() => return None,
+                    _ = heartbeat.tick() => json!({}),
+                    change = receiver.recv() => match change {
+                        Ok(index) => json!({ "index": index }),
+                        Err(RecvError::Lagged(_)) => json!({ "reset": true }),
+                        Err(RecvError::Closed) => return None,
+                    },
+                }
+            };
+            let line = Ok::<_, std::convert::Infallible>(Bytes::from(format!("{line}\n")));
+            Some((line, (Some(receiver), heartbeat, stopping, false)))
+        },
+    );
+
+    (
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        axum::body::Body::from_stream(lines),
+    )
+        .into_response()
+}
+
 /// A writer's answer to what only the server does.
 async fn only_on_server() -> ApiError {
     ApiError(
@@ -345,6 +404,7 @@ async fn put_settings(
     // ...and the engine loads the index again for its new fields, building its segments again
     // when they hold other ones.
     state.app.lexicon.unload(&name);
+    state.app.publish(&name);
 
     let status = if current.is_some() {
         StatusCode::OK
@@ -362,6 +422,7 @@ async fn delete_index(
     check_name(&name)?;
     let deleted = state.app.lexicon.delete_index(&name).await?;
     lock(&state.app.indexes).remove(&name);
+    state.app.publish(&name);
     if !deleted {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -449,6 +510,7 @@ async fn upsert(
     }
     let count = documents.len();
     state.app.lexicon.upsert(index, documents).await?;
+    state.app.publish(&name);
 
     Ok(Json(json!({ "upserted": count })))
 }
@@ -471,6 +533,7 @@ async fn delete_documents(
     }
     let count = body.keys.len();
     state.app.lexicon.delete(&loaded.index, body.keys).await?;
+    state.app.publish(&name);
 
     Ok(Json(json!({ "deleted": count })))
 }
@@ -479,6 +542,7 @@ async fn delete_documents(
 async fn flush(Extension(state): Shared, Path(name): Path<String>) -> ApiResult<Json<Value>> {
     let loaded = state.load(&name).await?;
     state.app.lexicon.flush(&loaded.index).await?;
+    state.app.publish(&name);
 
     Ok(Json(json!({ "flushed": true })))
 }

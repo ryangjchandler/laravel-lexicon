@@ -179,6 +179,9 @@ struct Shard {
     /// `writes` as of the last refresh, so a refresh can tell whether this process stopped
     /// writing.
     writes_at_refresh: AtomicU64,
+    /// How many times the index's documents changed in this process's memory, by its own writes
+    /// or ones a refresh read, so a program can tell when a search's results may have changed.
+    changes: AtomicU64,
 }
 
 struct State {
@@ -434,6 +437,7 @@ impl Lexicon {
                         unloaded_writes: AtomicU64::new(0),
                         unloaded_bytes: AtomicU64::new(0),
                         writes_at_refresh: AtomicU64::new(0),
+                        changes: AtomicU64::new(0),
                     })
                 }),
         )
@@ -471,6 +475,7 @@ impl Lexicon {
             if state.loaded {
                 state.collection.apply(version, &change);
                 state.logs.insert(file, (version, size));
+                shard.changes.fetch_add(1, Ordering::AcqRel);
                 state.due(self.config.compact_after)
             } else {
                 shard.unloaded_writes.fetch_add(1, Ordering::AcqRel);
@@ -529,6 +534,7 @@ impl Lexicon {
             let mut state = write(&shard.state);
             if state.manifest.is_some() || !state.collection.is_empty() {
                 *state = State::new(&shard.schema);
+                shard.changes.fetch_add(1, Ordering::AcqRel);
             }
             state.loaded = true;
             state.listed = seen;
@@ -618,6 +624,9 @@ impl Lexicon {
 
         let mut state = write(&shard.state);
         let state = &mut *state;
+        if rebuild.is_some() || !read_logs.is_empty() {
+            shard.changes.fetch_add(1, Ordering::AcqRel);
+        }
         // A log file that the manifest covers is in its segments...
         state.logs.retain(|file, _| !covered.contains(file));
         if let Some((file, manifest, segments)) = rebuild {
@@ -1036,6 +1045,15 @@ impl Lexicon {
     /// settings, because it reads its fields from `index`.
     pub fn register(&self, index: &Index) {
         self.entry(index);
+    }
+
+    /// How many times the index's documents changed in this process's memory, or `None` when
+    /// this process doesn't hold the index. A search's results can differ only after it changes.
+    #[must_use]
+    pub fn changes(&self, name: &str) -> Option<u64> {
+        lock(&self.indexes)
+            .get(name)
+            .map(|shard| shard.changes.load(Ordering::Acquire))
     }
 
     /// Drop the index from memory, so the next search or write loads it again for the fields it

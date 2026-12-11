@@ -17,7 +17,7 @@ LEXICON_STORAGE=s3://my-bucket/search LEXICON_KEY=secret cargo run --release -p 
 | `LEXICON_LISTEN` | `0.0.0.0:$PORT`, or port 7700 | The address to listen on |
 | `LEXICON_PATH` | `lexicon` | The directory in the storage that holds the indexes |
 | `LEXICON_COMPACT_AFTER` | `100` | How many write log files an index collects before they are compacted into a segment |
-| `LEXICON_MODE` | `server` | `server`, or `writer` for a process that only stores writes; see below |
+| `LEXICON_MODE` | `server` | `server`; `writer` for a process that only stores writes; or `agent` for a cache beside an application. See below |
 | `LEXICON_REFRESH_EVERY_MS` | `1000` | How often the server reads writes that were stored without it, and compacts |
 
 On SIGTERM, the server finishes the requests in flight, the current refresh, and any running compactions before it exits.
@@ -27,6 +27,24 @@ On SIGTERM, the server finishes the requests in flight, the current refresh, and
 A process started with `LEXICON_MODE=writer` stores documents, deletions, flushes, and index settings in the storage, then returns. It never loads an index, compacts, or searches: searches, `GET /indexes`, and deleting an index get a 421 that points to the server. Writers keep no state, so any number can run, including while the server is stopped. The server reads their writes when it starts, or on its next refresh if it's running, and compacts them.
 
 A writer applies index settings it has already read until it restarts, so change settings through the server, or restart writers after changing them.
+
+### Agents
+
+A process started with `LEXICON_MODE=agent` runs beside an application and speaks the same API. The application points at the agent instead of the server, and the agent forwards every request to the server over pooled connections, answering repeated searches from a cache.
+
+```shell
+LEXICON_MODE=agent LEXICON_UPSTREAM=http://search.internal:7700 lexicon-server
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LEXICON_UPSTREAM` | required | The server's `http://` URL on the private network |
+| `LEXICON_AGENT_CACHE_MB` | `32` | How much memory the cache of search results may use; the oldest results go first |
+| `LEXICON_LISTEN` | `127.0.0.1:$PORT`, or port 7700 | The address to listen on, only on this machine by default |
+
+A cached result is never stale. The agent follows each app's `GET /changes` stream from the server, drops an index's results when the server reports a change to it, including writes a writer stored that the server read on a refresh, and caches nothing for an app while its stream is down. Results are cached per key, so one app never reads another's, and for at most a minute, so a revoked key stops working within a minute. An application's own writes through the agent drop that index's results at once, so it reads what it wrote. Responses say whether the cache answered in an `x-lexicon-cache: hit` or `miss` header.
+
+On the 100,000-document benchmark below, a repeated search through the agent took about 0.1 ms, against 3.6–6 ms from the server. A search the cache can't answer costs one extra local hop.
 
 ### With Docker
 
@@ -72,6 +90,8 @@ This creates the app if it's missing and prints a new key. The app's other keys 
 ## API
 
 Every body is JSON. Errors return `{"error": "..."}` with a 4xx or 5xx status.
+
+**`GET /changes`** streams the app's index changes as lines of JSON, for agents: `{"hello": true}` once live, `{"index": "posts"}` when an index's results may have changed, `{"reset": true}` when changes were missed, and `{}` every 15 seconds.
 
 **`GET /health`** needs no key. It returns `{"status": "ok", "memory": {"resident_bytes": ..., "limit_bytes": ...}}`: the process's resident memory and its container's memory limit, or `null` where the system doesn't report one. Whatever runs the server can use it to show memory use and move to a larger size before the server runs out.
 

@@ -26,8 +26,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         writer: match env("LEXICON_MODE").as_deref() {
             None | Some("server") => false,
             Some("writer") => true,
+            Some("agent") => return agent().await,
             Some(other) => {
-                return Err(format!("`LEXICON_MODE={other}` isn't `server` or `writer`").into());
+                return Err(
+                    format!("`LEXICON_MODE={other}` isn't `server`, `writer`, or `agent`").into(),
+                );
             }
         },
     };
@@ -84,7 +87,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(%listen, storage = %storage_url, mode = if writer { "writer" } else { "server" }, "Lexicon is listening");
     axum::serve(listener, server.router.clone())
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown({
+            // ...ending agents' change streams first, which would otherwise hold it open...
+            let streams = server.stopping.clone();
+            async move {
+                shutdown().await;
+                streams.cancel();
+            }
+        })
         .await?;
 
     // ...and on the way out, let the refresh and compactions in progress finish. Every write a
@@ -92,6 +102,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     stopping.cancel();
     server.tasks.close();
     server.tasks.wait().await;
+
+    Ok(())
+}
+
+/// Run as an agent beside an application, forwarding to the server `LEXICON_UPSTREAM` names.
+async fn agent() -> Result<(), Box<dyn std::error::Error>> {
+    let upstream = env("LEXICON_UPSTREAM").ok_or(
+        "an agent needs LEXICON_UPSTREAM, the server's URL, such as http://search.internal:7700",
+    )?;
+    if !upstream.starts_with("http://") {
+        return Err("LEXICON_UPSTREAM must be an http:// URL on the private network".into());
+    }
+    let cache_bytes = parse("LEXICON_AGENT_CACHE_MB", 32_usize)? << 20;
+    // An agent serves the application beside it, so it listens only on this machine...
+    let listen = env("LEXICON_LISTEN").unwrap_or_else(|| {
+        format!(
+            "127.0.0.1:{}",
+            env("PORT").unwrap_or_else(|| "7700".to_owned())
+        )
+    });
+    let router = lexicon_server::agent::router(lexicon_server::agent::AgentConfig {
+        upstream: upstream.clone(),
+        cache_bytes,
+    });
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    tracing::info!(%listen, %upstream, cache_mb = cache_bytes >> 20, mode = "agent", "Lexicon is listening");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown())
+        .await?;
 
     Ok(())
 }

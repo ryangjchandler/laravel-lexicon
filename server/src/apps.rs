@@ -15,6 +15,7 @@ use bytes::Bytes;
 use lexicon_engine::{Error, Lexicon, Options, Result, Storage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
 use tokio_util::task::TaskTracker;
 
 use crate::host::ServerHost;
@@ -42,6 +43,32 @@ pub(crate) struct App {
     pub path: String,
     /// Each index's settings, read from the storage on first use.
     pub indexes: Mutex<HashMap<String, Arc<crate::api::Loaded>>>,
+    /// The name of each index whose search results may have changed, for agents' caches.
+    pub changes: broadcast::Sender<String>,
+    /// Each index's change count as of the last change sent.
+    sent: Mutex<HashMap<String, u64>>,
+}
+
+impl App {
+    /// Tell agents that the index's search results may have changed.
+    pub(crate) fn publish(&self, index: &str) {
+        if let Some(count) = self.lexicon.changes(index) {
+            lock(&self.sent).insert(index.to_owned(), count);
+        }
+        let _ = self.changes.send(index.to_owned());
+    }
+
+    /// Tell agents about each index whose documents changed without a request here, such as by
+    /// a writer's writes that a refresh read.
+    fn publish_changed(&self) {
+        let names: Vec<String> = lock(&self.indexes).keys().cloned().collect();
+        for name in names {
+            let count = self.lexicon.changes(&name);
+            if count.is_some() && count != lock(&self.sent).get(&name).copied() {
+                self.publish(&name);
+            }
+        }
+    }
 }
 
 /// Why a request's key doesn't open an app.
@@ -149,6 +176,8 @@ impl Apps {
                 )),
                 path,
                 indexes: Mutex::new(HashMap::new()),
+                changes: broadcast::channel(1024).0,
+                sent: Mutex::new(HashMap::new()),
             })
         }))
     }
@@ -239,6 +268,7 @@ impl Apps {
             if let Err(error) = app.lexicon.refresh().await {
                 failure.get_or_insert(error);
             }
+            app.publish_changed();
         }
         failure.map_or(Ok(()), Err)
     }
