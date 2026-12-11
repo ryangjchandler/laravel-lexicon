@@ -5,6 +5,7 @@ use laravel::http::Json;
 use laravel::view::Html;
 use serde_json::{Value, json};
 
+use crate::remote::RemoteEngine;
 use crate::{Lexicon, LexiconConfig};
 
 /// `GET /lexicon`: the dashboard, one page that reads [`stats`] every few seconds.
@@ -16,16 +17,28 @@ pub async fn show(config: Section<LexiconConfig>) -> Html {
 }
 
 /// `GET /lexicon/api/stats`: every index this process loaded or the disk holds, the settings
-/// Lexicon runs with, and this process's memory.
+/// Lexicon runs with, and this process's memory. With `LEXICON_URL` set, the server's indexes and
+/// memory instead.
 ///
 /// # Errors
 ///
-/// Fails when the disk can't be read.
+/// Fails when the disk or the server can't be read.
 pub async fn stats(
     lexicon: Inject<Lexicon>,
     config: Section<LexiconConfig>,
     filesystems: Section<Filesystems>,
 ) -> laravel::Result<Json<Value>> {
+    if let Some(url) = &config.url {
+        let (indexes, memory) = RemoteEngine::new(url, config.key.as_deref())
+            .stats()
+            .await?;
+        return Ok(Json(json!({
+            "indexes": indexes,
+            "config": { "server": url },
+            "memory": memory,
+        })));
+    }
+
     Ok(Json(json!({
         "indexes": lexicon.stats().await?,
         "config": {

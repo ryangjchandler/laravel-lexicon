@@ -7,6 +7,18 @@ use laravel::time::ExactDuration;
 /// `config.section_mut::<LexiconConfig>().disk = Some("s3".into());`
 #[derive(Debug, Clone, Section)]
 pub struct LexiconConfig {
+    /// The URL of a Lexicon server, or of an agent beside the application, such as
+    /// `http://127.0.0.1:7700`. When it's set, the `lexicon` engine sends every write and search
+    /// there instead of running the engine in this process, so the disk, refresh, and compaction
+    /// settings below don't apply.
+    #[env("LEXICON_URL")]
+    pub url: Option<String>,
+
+    /// The key the server's `create-key` command printed for this application, sent with every
+    /// request to `LEXICON_URL`.
+    #[env("LEXICON_KEY")]
+    pub key: Option<String>,
+
     /// The storage disk that holds every index, such as `s3`, or `None` for the application's
     /// default disk, which `FILESYSTEM_DISK` or Laravel Cloud's default bucket chooses.
     #[env("LEXICON_DISK")]

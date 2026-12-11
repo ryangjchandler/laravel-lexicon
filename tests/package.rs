@@ -1296,3 +1296,203 @@ async fn a_write_orders_after_writes_from_a_clock_that_runs_ahead() -> laravel::
 
     Ok(())
 }
+
+/// A Lexicon server on memory storage, opened by the key `secret`, serving until the test ends.
+/// It returns the server's URL.
+async fn server() -> String {
+    let server = lexicon_server::Server::new(
+        lexicon_server::Config {
+            key: Some("secret".to_owned()),
+            ..lexicon_server::Config::default()
+        },
+        lexicon_server::ObjectStorage::new(std::sync::Arc::new(
+            object_store::memory::InMemory::new(),
+        )),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, server.router).await });
+    url
+}
+
+/// An application that sends its writes and searches to the server at `url`.
+fn configure_remote(storage: &Storage, url: &str) -> ApplicationBuilder {
+    configure(storage).with_envs([("LEXICON_URL", url), ("LEXICON_KEY", "secret")])
+}
+
+#[laravel::test]
+async fn with_a_server_url_the_server_runs_writes_and_searches() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let url = server().await;
+    let app = configure_remote(&storage, &url).create();
+    let ids = app
+        .scope(async || {
+            let popular = post("Pasta night", "", "pasta", 300).await?;
+            let quiet = post("Pasta for one", "", "pasta", 20).await?;
+            let soup = post("Pasta soup", "", "soup", 900).await?;
+            let draft = create!(Post {
+                title: "Pasta draft",
+                body: "",
+                category: "pasta",
+                views: 5000,
+                published: false,
+            })
+            .await?;
+            Ok::<_, laravel::Error>([popular.id, quiet.id, soup.id, draft.id])
+        })
+        .await?;
+
+    // Searches filter, order, page, and change with the models, as on the embedded engine...
+    app.scope(async || {
+        assert_filters_and_orders(ids).await?;
+        assert_eq!(Post::search("pasta").paginate(2).await?.total(), 4);
+        assert_eq!(Post::search("pasta category:soup").keys().await?, [ids[2]]);
+
+        let mut first = post("Sourdough starter", "Flour and water.", "bread", 1).await?;
+        let second = post("Sourdough loaf", "Bake it hot.", "bread", 1).await?;
+        update!(first { title: "Focaccia" }).await?;
+        assert_eq!(Post::search("sourdough").keys().await?, [second.id]);
+        second.delete().await?;
+        assert!(Post::search("sourdough").keys().await?.is_empty());
+        assert_eq!(Post::search("focaccia").keys().await?, [first.id]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // ...and the indexes live on the server, not the disk.
+    assert!(storage.files("lexicon").is_empty());
+    let searched = || async {
+        app.scope(async || Post::search("focaccia").keys().await)
+            .await
+    };
+    app.command("search:flush Post").await.assert_successful();
+    assert!(searched().await?.is_empty());
+    app.command("search:import Post").await.assert_successful();
+    assert_eq!(searched().await?.len(), 1);
+    // Another process deletes the index, and this one sends its settings again...
+    configure_remote(&storage, &url)
+        .create()
+        .command("search:delete-index Post")
+        .await
+        .assert_successful();
+    assert!(searched().await?.is_empty());
+    app.scope(async || post("Focaccia", "", "bread", 1).await)
+        .await?;
+    assert_eq!(searched().await?.len(), 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn with_a_server_url_searches_rank_by_meaning() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let url = server().await;
+    let app = configure_remote(&storage, &url).create();
+    app.scope(async || {
+        let ids = [
+            recipe("Carbonara", "Guanciale and pecorino.", true).await?,
+            recipe("Ramen", "Pork broth.", true).await?,
+            recipe("Tiramisu", "Mascarpone.", true).await?,
+            recipe("Al forno", "Lasagne sheets.", false).await?,
+        ];
+        assert_ranks_by_meaning(ids).await?;
+
+        // A search the embedded engine refuses fails alike before reaching the server.
+        let error = Post::search("pasta").semantic().keys().await.unwrap_err();
+        assert!(error.to_string().contains("embedding"), "{error}");
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn with_a_server_url_a_deploy_sends_its_new_marks() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let url = server().await;
+    let carbonara = configure_remote(&storage, &url)
+        .create()
+        .scope(async || {
+            create!(OldPost {
+                id: 1000,
+                title: "Carbonara",
+                body: "Guanciale.",
+                category: "pasta",
+                views: 1,
+                published: true,
+            })
+            .await
+        })
+        .await?;
+
+    // The new deploy marks more fields, which reach the server before its first search...
+    configure_remote(&storage, &url)
+        .with_env("SEARCH_PREFIX", "old_")
+        .create()
+        .scope(async || {
+            assert_eq!(Post::search("carbonara").keys().await?, [carbonara.id]);
+            assert!(Post::search("guanciale").keys().await?.is_empty());
+            let ramen = post("Ramen", "Tonkotsu broth.", "soup", 9).await?;
+            assert_eq!(Post::search("tonkotsu").keys().await?, [ramen.id]);
+            assert_eq!(
+                Post::search("")
+                    .filter(Post::category.eq("soup"))
+                    .order_by(Post::views.desc())
+                    .keys()
+                    .await?,
+                [ramen.id]
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+}
+
+#[laravel::test]
+async fn with_a_server_url_errors_name_the_server() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let url = server().await;
+
+    let error = configure(&storage)
+        .with_envs([("LEXICON_URL", url.as_str()), ("LEXICON_KEY", "wrong")])
+        .create()
+        .scope(async || Post::search("pasta").keys().await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("401"), "{error}");
+
+    // A port nothing listens on...
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let error = configure_remote(&storage, &closed)
+        .create()
+        .scope(async || Post::search("pasta").keys().await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("LEXICON_URL"), "{error}");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn with_a_server_url_the_dashboard_reports_the_servers_indexes() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let url = server().await;
+    let app = configure_remote(&storage, &url).create();
+    app.swap(Dashboard::gate(Admins));
+    app.scope(async || {
+        post("Ramen", "Broth.", "soup", 1).await?;
+        Post::search("ramen").keys().await?;
+
+        app.get("/lexicon/api/stats")
+            .header("x-admin", "1")
+            .await
+            .assert_ok()
+            .assert_json_path("indexes.0.name", "posts")
+            .assert_json_path("indexes.0.documents", 1)
+            .assert_json_path("indexes.0.searches", 1)
+            .assert_json_path("config.server", url.as_str());
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}

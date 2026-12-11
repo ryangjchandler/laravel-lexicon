@@ -125,10 +125,23 @@ Application::configure()
 
 **Use a shared cache store**, such as `database` or `redis`, so only one process compacts an index at a time.
 
+## Using a Lexicon server
+
+Instead of holding indexes in every process, an app can send its writes and searches to a [Lexicon server](https://github.com/ryangjchandler/laravel-lexicon/blob/main/server/README.md). Set its URL and the key its `create-key` command printed:
+
+```ini
+LEXICON_URL=http://search.internal:7700
+LEXICON_KEY=lxk_production_...
+```
+
+Models, searches, `SEARCH_QUEUE`, and the `search:*` commands work unchanged. Each process sends a model's fields to the server before the index's first write or search, and again after a deploy changes them. The dashboard then shows the server's indexes and memory. To answer repeated searches beside the app, point `LEXICON_URL` at an [agent](https://github.com/ryangjchandler/laravel-lexicon/blob/main/server/README.md#agents) instead of at the server.
+
 ## Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `LEXICON_URL` | None | A Lexicon server or agent to send writes and searches to. When set, the settings below it don't apply. |
+| `LEXICON_KEY` | None | The key sent to `LEXICON_URL`. |
 | `LEXICON_DISK` | Your default disk | The storage disk that holds the indexes. |
 | `LEXICON_PATH` | `lexicon` | The directory on the disk for the indexes. |
 | `LEXICON_REFRESH_EVERY` | `1` | How often, in seconds, each process picks up other processes' writes. |

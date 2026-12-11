@@ -8,6 +8,7 @@ use laravel::foundation::ServiceProvider;
 use lexicon_engine::{Lexicon, Options};
 
 use crate::engine::{DiskStorage, LaravelHost, LexiconEngine};
+use crate::remote::RemoteEngine;
 use crate::{Dashboard, LexiconConfig, routes};
 
 /// Registers Lexicon with a Laravel application as the `lexicon` search engine, which
@@ -31,6 +32,7 @@ impl ServiceProvider for LexiconServiceProvider {
         let config = app.config().section::<LexiconConfig>();
         let refresh_every = config.refresh_every;
         let dashboard_path = config.dashboard_path.clone();
+        let remote = config.url.is_some();
 
         app.singleton(async |app| {
             let config = app.config().section::<LexiconConfig>();
@@ -45,15 +47,26 @@ impl ServiceProvider for LexiconServiceProvider {
             ))
         });
 
-        app.search()
-            .extend("lexicon", |app, _definition| async move {
-                Ok(LexiconEngine(app.resolve::<Lexicon>().await?))
-            });
+        // With a server, the server holds the indexes, so this process has nothing to refresh...
+        if remote {
+            app.search()
+                .extend("lexicon", |app, _definition| async move {
+                    let config = app.config().section::<LexiconConfig>();
+                    let url = config.url.as_deref().unwrap_or_default();
+                    Ok(RemoteEngine::new(url, config.key.as_deref()))
+                });
+        } else {
+            app.search()
+                .extend("lexicon", |app, _definition| async move {
+                    Ok(LexiconEngine(app.resolve::<Lexicon>().await?))
+                });
 
-        // Read other processes' writes, such as queued syncs, in each server and queue worker.
-        app.ticks()
-            .every(refresh_every, refresh)
-            .name("lexicon-refresh");
+            // ...otherwise it reads other processes' writes, such as queued syncs, in each server
+            // and queue worker.
+            app.ticks()
+                .every(refresh_every, refresh)
+                .name("lexicon-refresh");
+        }
 
         // Open only in `local` until the application registers its own gate...
         app.instance(Dashboard::default());
@@ -74,6 +87,7 @@ impl ServiceProvider for LexiconServiceProvider {
             .eq_ignore_ascii_case("lexicon")
             || matches!(env, Environment::Local | Environment::Testing)
             || lexicon.allow_local_disk
+            || lexicon.url.is_some()
             || !is_local(filesystems, disk)
         {
             return Ok(());

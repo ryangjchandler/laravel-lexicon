@@ -210,7 +210,10 @@ fn of(index: &Index) -> lexicon_engine::Index {
 
 /// The engine's query for `search`, after checking that Lexicon can run it, with errors that say
 /// how to fix the model.
-fn query<'a>(index: &Index, search: &'a Search) -> laravel::Result<lexicon_engine::Query<'a>> {
+pub(crate) fn query<'a>(
+    index: &Index,
+    search: &'a Search,
+) -> laravel::Result<lexicon_engine::Query<'a>> {
     let model = index.model;
     if let Some(option) = search.options.keys().next() {
         return Err(laravel::Error::msg(format!(

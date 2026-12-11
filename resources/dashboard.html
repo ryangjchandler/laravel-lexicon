@@ -128,6 +128,11 @@ const POLL_MS = 5000;
 const KEEP = 120;
 const samples = [];
 let last = null;
+
+/// Who the numbers describe: this process, or the server `LEXICON_URL` names.
+function where() {
+  return last && last.config.server ? "the server" : "this process";
+}
 let error = null;
 
 const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -215,7 +220,7 @@ function indexTable(indexes) {
     const cells = i.loaded
       ? `<td class="num">${num(i.documents)}</td><td class="num">${num(i.segments.length)}</td><td class="num">${bytes(size(i))}</td>
          <td class="num">${num(i.pending_writes)}</td><td class="num">${num(i.searches)}</td><td class="num">${ms(i.average_search_ms)}</td><td>${ago(i.compacted_at)}</td>`
-      : '<td colspan="7" class="muted">Not loaded in this process</td>';
+      : `<td colspan="7" class="muted">Not loaded in ${where()}</td>`;
     return `<tr class="link" data-href="${href(i.name)}"><td class="name">${esc(i.name)}${i.dimensions ? ' <span class="badge">Semantic</span>' : ""}</td>${cells}</tr>`;
   }).join("");
   return `<div class="scroll"><table><thead><tr>
@@ -231,17 +236,17 @@ function dashboard() {
   const config = last.config;
   return `
   <div class="card">
-    <div class="card-head"><h2>Overview</h2><span class="aside">This process, since it started</span></div>
+    <div class="card-head"><h2>Overview</h2><span class="aside">${where() === "the server" ? "The server" : "This process"}, since it started</span></div>
     <div class="stats">
-      ${stat("Searches", num(t.searches), rate ? `${num(Math.round(rate.searches))} per minute now` : "Since this process started")}
+      ${stat("Searches", num(t.searches), rate ? `${num(Math.round(rate.searches))} per minute now` : `Since ${where()} started`)}
       ${stat("Average search", ms(t.average), "Across every index")}
       ${stat("Writes", num(t.writes), "Upserts, deletions, and flushes")}
       ${stat("Pending writes", num(t.pending), t.pending ? "Waiting for compaction" : "Every write is compacted")}
-      ${stat("Indexes", num(last.indexes.length), `${num(t.loaded.length)} loaded in this process`)}
+      ${stat("Indexes", num(last.indexes.length), `${num(t.loaded.length)} loaded in ${where()}`)}
       ${stat("Documents", num(t.documents), "In loaded indexes")}
-      ${stat("Stored", bytes(t.stored), `${num(t.segments)} segments on the ${config.disk} disk`)}
+      ${stat("Stored", bytes(t.stored), config.server ? `${num(t.segments)} segments on the server's storage` : `${num(t.segments)} segments on the ${config.disk} disk`)}
       ${stat("Memory", bytes(memory.resident_bytes),
-        memory.limit_bytes ? `Of the ${bytes(memory.limit_bytes)} limit` : "Resident in this process",
+        memory.limit_bytes ? `Of the ${bytes(memory.limit_bytes)} limit` : `Resident in ${where()}`,
         memory.limit_bytes && memory.resident_bytes ? memory.resident_bytes / memory.limit_bytes : null)}
     </div>
   </div>
@@ -252,10 +257,11 @@ function dashboard() {
   <div class="card">
     <div class="card-head"><h2>Configuration</h2></div>
     <div class="stats small">
+      ${config.server ? stat("Server", config.server, "LEXICON_URL") : `
       ${stat("Disk", config.disk, "LEXICON_DISK")}
       ${stat("Path", config.path, "LEXICON_PATH")}
       ${stat("Refresh", `Every ${config.refresh_every_seconds}s`, "LEXICON_REFRESH_EVERY")}
-      ${stat("Compaction", `After ${num(config.compact_after)} writes`, "LEXICON_COMPACT_AFTER")}
+      ${stat("Compaction", `After ${num(config.compact_after)} writes`, "LEXICON_COMPACT_AFTER")}`}
     </div>
   </div>`;
 }
@@ -277,7 +283,7 @@ function indexPage(name) {
   }
   const title = `<h1 class="title">${esc(index.name)}${index.dimensions ? ' <span class="badge">Semantic</span>' : ""}</h1>`;
   if (!index.loaded) {
-    return `${crumbs}${title}<div class="card"><div class="note">This process hasn't loaded <strong>${esc(index.name)}</strong> yet. It loads on the first search or write, and its numbers appear here then.</div></div>`;
+    return `${crumbs}${title}<div class="card"><div class="note">${where() === "the server" ? "The server" : "This process"} hasn't loaded <strong>${esc(index.name)}</strong> yet. It loads on the first search or write, and its numbers appear here then.</div></div>`;
   }
   const segments = index.segments.length
     ? `<div class="scroll"><table><thead><tr><th>Segment</th><th class="num">Documents</th><th class="num">Replaced</th><th class="num">Size</th><th>Written</th></tr></thead><tbody>${
@@ -292,9 +298,9 @@ function indexPage(name) {
       ${stat("Segments", num(index.segments.length), "Listed by the newest manifest")}
       ${stat("Stored", bytes(size(index)), "Segments and pending writes")}
       ${stat("Last compaction", ago(index.compacted_at), index.compacted_at ? new Date(index.compacted_at).toLocaleString() : "Not compacted yet")}
-      ${stat("Searches", num(index.searches), "By this process")}
-      ${stat("Average search", ms(index.average_search_ms), "By this process")}
-      ${stat("Writes", num(index.writes), "By this process")}
+      ${stat("Searches", num(index.searches), `By ${where()}`)}
+      ${stat("Average search", ms(index.average_search_ms), `By ${where()}`)}
+      ${stat("Writes", num(index.writes), `By ${where()}`)}
       ${stat("Pending writes", num(index.pending_writes), bytes(index.pending_bytes) + " waiting for compaction")}
     </div>
   </div>
@@ -336,7 +342,7 @@ function metrics() {
   const points = series();
   const minutes = points.length ? Math.max(1, Math.round((points.at(-1).t - samples[0].t) / 60000)) : 0;
   return `
-  <div class="card"><div class="note muted">These charts show this process from the moment you opened this page${points.length ? `, ${minutes} minute${minutes === 1 ? "" : "s"} ago` : ""}. They keep the last ten minutes.</div></div>
+  <div class="card"><div class="note muted">These charts show ${where()} from the moment you opened this page${points.length ? `, ${minutes} minute${minutes === 1 ? "" : "s"} ago` : ""}. They keep the last ten minutes.</div></div>
   <div class="charts">
     ${chart("Searches per minute", points.map((p) => p.searches), (v) => num(Math.round(v)))}
     ${chart("Average search time", points.map((p) => p.average), ms)}
