@@ -109,7 +109,7 @@ When you add embeddings to a model, upgrade every process to Lexicon 0.2 or late
 
 ## Limits
 
-- **Each process holds its indexes in memory**, which suits up to a few hundred thousand rows. A 100,000-post index takes about 50 MiB, or about 250 MiB with 1,536-dimension embeddings. Importing embeddings briefly needs more, about 400 MiB for 100,000 rows.
+- **Each process holds its indexes in memory**, which suits up to a few hundred thousand rows. A 100,000-post index takes about 50 MiB, or about 250 MiB with 1,536-dimension embeddings. Importing them peaks at about 470 MiB for 100,000 rows, which fits a 512 MiB instance.
 - **Long-running console commands** only see other processes' writes if they run ticks, with `#[command(.., long_running, with_ticks)]`.
 
 ## License

@@ -65,7 +65,7 @@ const MERGE_AT: usize = 10;
 /// About the most memory a merged segment takes, which a merge holds twice while it runs: the
 /// segments it merges, and the merged one. A segment over half of it stays as it is until changes
 /// and deletions leave less than half of its documents current.
-const MERGE_BYTES: usize = 64 << 20;
+const MERGE_BYTES: usize = 32 << 20;
 
 /// About the memory each document takes in a segment besides its embedding's codes.
 const ROW_BYTES: usize = 400;
@@ -325,12 +325,20 @@ impl Lexicon {
                     .collect()
             };
             let mut segments = Vec::with_capacity(manifest.segments.len());
+            let mut fetched = false;
             for id in &manifest.segments {
                 let segment = match known.get(id) {
                     Some(segment) => Arc::clone(segment),
-                    None => Arc::new(fetch_segment(&disk, &dir, id, &shard.schema).await?),
+                    None => {
+                        fetched = true;
+                        Arc::new(fetch_segment(&disk, &dir, id, &shard.schema).await?)
+                    }
                 };
                 segments.push((id.clone(), segment));
+            }
+            // A segment's file is read whole before it's decoded, so free the files' memory...
+            if fetched {
+                release_memory();
             }
             rebuild = Some((file, manifest, segments));
         }
@@ -399,6 +407,7 @@ impl Lexicon {
     /// so that two processes don't compact the same index at once.
     async fn compact(&self, name: &str, shard: &Shard) -> laravel::Result<()> {
         let _compacting = shard.compacting.lock().await;
+        release_memory();
         let dir = self.dir(name);
         laravel::cache::lock(&format!("lexicon:compact:{dir}"), 5.minutes())?
             .get(async || {
@@ -620,8 +629,27 @@ impl Lexicon {
                 Ok(())
             })
             .await?;
+        release_memory();
 
         Ok(())
+    }
+}
+
+/// Hand freed memory back to the operating system, after reading segments, and before and after a
+/// compaction. glibc's
+/// allocator keeps freed memory for the thread that freed it, so on a small instance, the writes
+/// since the last compaction and the segments a compaction replaces would otherwise stay resident
+/// beside the segments it builds.
+fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim` only returns free memory to the system.
+        unsafe {
+            malloc_trim(0);
+        }
     }
 }
 
