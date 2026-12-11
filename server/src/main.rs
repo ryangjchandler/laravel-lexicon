@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config {
         path: env("LEXICON_PATH").unwrap_or(defaults.path),
         compact_after: parse("LEXICON_COMPACT_AFTER", defaults.compact_after)?,
-        api_key: env("LEXICON_API_KEY"),
+        key: env("LEXICON_KEY"),
     };
     let refresh_every = Duration::from_millis(parse("LEXICON_REFRESH_EVERY_MS", 1000)?);
     let listen = env("LEXICON_LISTEN").unwrap_or_else(|| {
@@ -31,18 +31,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             env("PORT").unwrap_or_else(|| "7700".to_owned())
         )
     });
-    if config.api_key.is_none() {
-        tracing::warn!(
-            "LEXICON_API_KEY isn't set, so anyone who can reach this server can read and change its indexes"
-        );
-    }
 
     let server = Server::new(config, ObjectStorage::from_url(&storage_url)?);
+
+    // `lexicon-server create-key {app}` adds a key to an app, creating it, and prints the key.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["create-key", app] => {
+            println!("{}", server.create_key(app).await?);
+            return Ok(());
+        }
+        _ => return Err("usage: lexicon-server [create-key <app>]".into()),
+    }
+    if env("LEXICON_KEY").is_none() {
+        tracing::warn!(
+            "LEXICON_KEY isn't set, so anyone who can reach this server can read and change the default app's indexes"
+        );
+    }
 
     // Read writes stored straight to the storage, such as while this server was stopped, and
     // compact the indexes whose logs are due...
     let stopping = CancellationToken::new();
-    let lexicon = Arc::clone(&server.lexicon);
+    let server = Arc::new(server);
+    let refresher = Arc::clone(&server);
     let refreshing = stopping.clone();
     server.tasks.spawn(async move {
         let mut ticks = tokio::time::interval(refresh_every);
@@ -51,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 () = refreshing.cancelled() => break,
                 _ = ticks.tick() => {
-                    if let Err(error) = lexicon.refresh().await {
+                    if let Err(error) = refresher.refresh().await {
                         tracing::warn!(%error, "a refresh failed; the next one tries again");
                     }
                 }
@@ -61,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(%listen, storage = %storage_url, "Lexicon is listening");
-    axum::serve(listener, server.router)
+    axum::serve(listener, server.router.clone())
         .with_graceful_shutdown(shutdown())
         .await?;
 

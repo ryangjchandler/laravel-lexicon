@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use lexicon_server::{Config, ObjectStorage, Server};
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -49,7 +50,7 @@ async fn call_with(
 fn server(store: &Arc<InMemory>) -> Server {
     Server::new(
         Config {
-            api_key: Some("secret".to_owned()),
+            key: Some("secret".to_owned()),
             compact_after: 2,
             ..Config::default()
         },
@@ -237,4 +238,85 @@ async fn requests_need_the_key_and_valid_input() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn apps_keep_their_indexes_apart() {
+    let store = Arc::new(InMemory::new());
+    let server = server(&store);
+    let api = &server.router;
+    let production = server.create_key("production").await.unwrap();
+    let staging = server.create_key("staging").await.unwrap();
+    assert!(production.starts_with("lxk_production_"), "{production}");
+
+    // Each app has its own `posts` index...
+    for (key, title) in [(&production, "live backups"), (&staging, "test backups")] {
+        let key = Some(key.as_str());
+        let (status, _) =
+            call_with(api, Method::PUT, "/indexes/posts", Some(settings()), key).await;
+        assert_eq!(status, StatusCode::CREATED);
+        call_with(
+            api,
+            Method::POST,
+            "/indexes/posts/documents",
+            Some(json!({ "documents": [{ "key": 1, "fields": { "title": title } }] })),
+            key,
+        )
+        .await;
+    }
+    let search = |key: &str| {
+        let key = key.to_owned();
+        async move {
+            call_with(
+                api,
+                Method::POST,
+                "/indexes/posts/search",
+                Some(json!({ "q": "live" })),
+                Some(&key),
+            )
+            .await
+            .1["total"]
+                .clone()
+        }
+    };
+    assert_eq!(search(&production).await, 1);
+    assert_eq!(search(&staging).await, 0);
+    // ...which the default app doesn't see either.
+    let (status, _) = call(api, Method::POST, "/indexes/posts/search", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A second key works beside the first, so keys rotate without downtime...
+    let rotated = server.create_key("production").await.unwrap();
+    assert_eq!(search(&rotated).await, 1);
+    assert_eq!(search(&production).await, 1);
+
+    // ...and a key with another app's name, a made-up secret, or a missing app is refused.
+    let secret = production.rsplit('_').next().unwrap();
+    for forged in [
+        format!("lxk_staging_{secret}"),
+        "lxk_production_0000".to_owned(),
+        format!("lxk_missing_{secret}"),
+    ] {
+        let (status, _) = call_with(api, Method::GET, "/indexes", None, Some(&forged)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{forged}");
+    }
+
+    // Revoking a key is a write to the app's record, which a server reads on its next check.
+    store
+        .put(
+            &object_store::path::Path::from("lexicon/apps/production.json"),
+            json!({ "keys": [] }).to_string().into(),
+        )
+        .await
+        .unwrap();
+    let fresh = self::server(&store);
+    let (status, _) = call_with(
+        &fresh.router,
+        Method::GET,
+        "/indexes",
+        None,
+        Some(&production),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

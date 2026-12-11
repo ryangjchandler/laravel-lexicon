@@ -164,14 +164,14 @@ async fn latency() {
         None => {
             let server = Server::new(
                 Config {
-                    api_key: Some(key.clone()),
+                    key: Some(key.clone()),
                     ..Config::default()
                 },
                 ObjectStorage::new(Arc::new(InMemory::new())),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let lexicon = Arc::clone(&server.lexicon);
+            let lexicon = server.lexicon(lexicon_server::DEFAULT_APP);
             tokio::spawn(async move { axum::serve(listener, server.router).await });
             local = Some((
                 lexicon,

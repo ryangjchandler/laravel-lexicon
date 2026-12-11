@@ -13,10 +13,12 @@ publish = false
 axum = "0.8.9"
 bytes = "1.12.2"
 futures-util = "0.3.34"
+getrandom = "0.4.4"
 lexicon-engine = { version = "0.5.0", path = "../engine" }
 object_store = { version = "0.14.2", features = ["aws"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = "0.1.44"

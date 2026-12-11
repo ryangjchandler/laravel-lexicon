@@ -7,13 +7,13 @@ Run one server per storage location. Its compaction lock lives in memory, so two
 ## Running it
 
 ```shell
-LEXICON_STORAGE=s3://my-bucket/search LEXICON_API_KEY=secret cargo run --release -p lexicon-server
+LEXICON_STORAGE=s3://my-bucket/search LEXICON_KEY=secret cargo run --release -p lexicon-server
 ```
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LEXICON_STORAGE` | `file://./storage` | Where indexes live: `s3://bucket/prefix`, `file:///path`, or `memory://`. S3 reads the usual `AWS_*` variables; set `AWS_ENDPOINT` for an S3-compatible bucket outside AWS |
-| `LEXICON_API_KEY` | none | The key every request except `/health` must send as `Authorization: Bearer {key}` |
+| `LEXICON_KEY` | none | A key for the built-in `default` app, for a server with one app. Without it, requests with no key open the `default` app |
 | `LEXICON_LISTEN` | `0.0.0.0:$PORT`, or port 7700 | The address to listen on |
 | `LEXICON_PATH` | `lexicon` | The directory in the storage that holds the indexes |
 | `LEXICON_COMPACT_AFTER` | `100` | How many write log files an index collects before they are compacted into a segment |
@@ -27,7 +27,7 @@ Build the image from the repository root:
 
 ```shell
 docker build -f server/Dockerfile -t lexicon-server .
-docker run -p 7700:7700 -e LEXICON_STORAGE=s3://my-bucket/search -e LEXICON_API_KEY=secret lexicon-server
+docker run -p 7700:7700 -e LEXICON_STORAGE=s3://my-bucket/search -e LEXICON_KEY=secret lexicon-server
 ```
 
 The image runs as a non-root user and listens on `$PORT`, 7700 by default. Without `LEXICON_STORAGE`, it keeps indexes in `/data/indexes`, which is lost when the container is replaced unless `/data` is a volume.
@@ -49,6 +49,18 @@ Measured in an 8-vCPU orb, median of 200 runs, with searches returning 15 keys u
 | Blank + filter + sort | 1.61 ms | 1.83 ms | 1.98 ms |
 
 HTTP adds 0.2–0.5 ms per search, from the request and its JSON. A response of 1,000 keys with their scores adds about 1.2 ms. A network between regions or availability zones adds its own round trip on top. Importing the documents in batches of 500 took 13–15 ms per batch, and the container used 124 MiB for the 100,000 documents.
+
+## Apps and keys
+
+A server holds apps. Each app is a separate set of indexes with its own keys, so production and staging can share one server without seeing each other's indexes. A request opens the app its key belongs to, sent as `Authorization: Bearer {key}` on every request except `/health`.
+
+App keys look like `lxk_{app}_{secret}`. Create one with:
+
+```shell
+lexicon-server create-key production
+```
+
+This creates the app if it's missing and prints a new key. The app's other keys keep working, so a key rotates without downtime. Keys are stored only as SHA-256 hashes, in `{LEXICON_PATH}/apps/{app}.json`, and the app's indexes live in `{LEXICON_PATH}/indexes/{app}/`. Whatever provisions the server can manage keys by writing that file, even while the server is stopped. To revoke a key, remove its hash. The server caches a checked key for up to a minute, so a revoked key stops working within a minute.
 
 ## API
 

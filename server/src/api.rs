@@ -1,8 +1,9 @@
 //! The HTTP API: an index's settings, its documents, and searches of it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use axum::Extension;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
@@ -10,46 +11,37 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use lexicon_engine::{
-    Document, Field, Filter, Index, Lexicon, Operator, Query, Ranking, Sort, Storage,
-};
+use lexicon_engine::{Document, Field, Filter, Index, Operator, Query, Ranking, Sort, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::apps::{App, Apps, Refused};
 use crate::storage::ObjectStorage;
 
 /// The largest request body: 500 documents with 1,536-dimension embeddings take about 8 MiB.
 const BODY_LIMIT: usize = 64 << 20;
 
 struct Inner {
-    lexicon: Arc<Lexicon>,
+    apps: Arc<Apps>,
     storage: ObjectStorage,
-    path: String,
-    api_key: Option<String>,
-    /// Each index's settings, read from the storage on first use.
-    indexes: Mutex<HashMap<String, Arc<Loaded>>>,
 }
 
-struct Loaded {
+pub(crate) struct Loaded {
     settings: Settings,
     index: Index,
 }
 
-type Shared = State<Arc<Inner>>;
-
-pub(crate) fn router(
-    lexicon: Arc<Lexicon>,
+/// The app a request's key opened, which every handler but `/health` works in.
+#[derive(Clone)]
+struct Scope {
+    app: Arc<App>,
     storage: ObjectStorage,
-    path: String,
-    api_key: Option<String>,
-) -> Router {
-    let state = Arc::new(Inner {
-        lexicon,
-        storage,
-        path,
-        api_key,
-        indexes: Mutex::new(HashMap::new()),
-    });
+}
+
+type Shared = Extension<Scope>;
+
+pub(crate) fn router(apps: Arc<Apps>, storage: ObjectStorage) -> Router {
+    let state = Arc::new(Inner { apps, storage });
     let api = Router::new()
         .route("/indexes", get(indexes))
         .route(
@@ -198,34 +190,27 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
-async fn authorize(State(state): Shared, request: Request, next: Next) -> Response {
-    let Some(key) = &state.api_key else {
-        return next.run(request).await;
-    };
+async fn authorize(State(state): State<Arc<Inner>>, mut request: Request, next: Next) -> Response {
     let given = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if given.is_some_and(|given| same(given.as_bytes(), key.as_bytes())) {
-        return next.run(request).await;
+    match state.apps.authenticate(given).await {
+        Ok(app) => {
+            request.extensions_mut().insert(Scope {
+                app,
+                storage: state.storage.clone(),
+            });
+            next.run(request).await
+        }
+        Err(Refused::Unauthorized) => ApiError(
+            StatusCode::UNAUTHORIZED,
+            "send an app's key as `Authorization: Bearer {key}`".to_owned(),
+        )
+        .into_response(),
+        Err(Refused::Failed(error)) => ApiError::from(error).into_response(),
     }
-
-    ApiError(
-        StatusCode::UNAUTHORIZED,
-        "send the server's key as `Authorization: Bearer {key}`".to_owned(),
-    )
-    .into_response()
-}
-
-/// Whether two keys are equal, taking as long whichever byte differs.
-fn same(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0, |differs, (left, right)| differs | (left ^ right))
-            == 0
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -248,17 +233,14 @@ fn check_name(name: &str) -> ApiResult<()> {
     }
 }
 
-impl Inner {
+impl Scope {
     fn settings_path(&self, name: &str) -> String {
-        match self.path.trim_matches('/') {
-            "" => format!("{name}/settings.json"),
-            root => format!("{root}/{name}/settings.json"),
-        }
+        format!("{}/{name}/settings.json", self.app.path)
     }
 
     async fn load(&self, name: &str) -> ApiResult<Arc<Loaded>> {
         check_name(name)?;
-        if let Some(loaded) = lock(&self.indexes).get(name) {
+        if let Some(loaded) = lock(&self.app.indexes).get(name) {
             return Ok(Arc::clone(loaded));
         }
         let Some(bytes) = self.storage.get(&self.settings_path(name)).await? else {
@@ -272,7 +254,7 @@ impl Inner {
             index: settings.index(name),
             settings,
         });
-        lock(&self.indexes).insert(name.to_owned(), Arc::clone(&loaded));
+        lock(&self.app.indexes).insert(name.to_owned(), Arc::clone(&loaded));
 
         Ok(loaded)
     }
@@ -280,19 +262,22 @@ impl Inner {
 
 /// `GET /indexes`: every index this server loaded or the storage holds, with its documents,
 /// segments, sizes, and searches.
-async fn indexes(State(state): Shared) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({ "indexes": state.lexicon.stats().await? })))
+async fn indexes(Extension(state): Shared) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({ "indexes": state.app.lexicon.stats().await? })))
 }
 
 /// `GET /indexes/{name}`: the index's settings.
-async fn get_settings(State(state): Shared, Path(name): Path<String>) -> ApiResult<Json<Settings>> {
+async fn get_settings(
+    Extension(state): Shared,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Settings>> {
     Ok(Json(state.load(&name).await?.settings.clone()))
 }
 
 /// `PUT /indexes/{name}`: create the index, or change its settings. Sending the same settings
 /// again changes nothing, so a deploy may send them every time.
 async fn put_settings(
-    State(state): Shared,
+    Extension(state): Shared,
     Path(name): Path<String>,
     Json(settings): Json<Settings>,
 ) -> ApiResult<(StatusCode, Json<Settings>)> {
@@ -317,7 +302,7 @@ async fn put_settings(
             Bytes::from(serde_json::to_vec(&settings)?),
         )
         .await?;
-    lock(&state.indexes).insert(
+    lock(&state.app.indexes).insert(
         name.clone(),
         Arc::new(Loaded {
             index: settings.index(&name),
@@ -326,7 +311,7 @@ async fn put_settings(
     );
     // ...and the engine loads the index again for its new fields, building its segments again
     // when they hold other ones.
-    state.lexicon.unload(&name);
+    state.app.lexicon.unload(&name);
 
     let status = if current.is_some() {
         StatusCode::OK
@@ -337,10 +322,13 @@ async fn put_settings(
 }
 
 /// `DELETE /indexes/{name}`: delete the index, its documents, and its settings.
-async fn delete_index(State(state): Shared, Path(name): Path<String>) -> ApiResult<Json<Value>> {
+async fn delete_index(
+    Extension(state): Shared,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
     check_name(&name)?;
-    let deleted = state.lexicon.delete_index(&name).await?;
-    lock(&state.indexes).remove(&name);
+    let deleted = state.app.lexicon.delete_index(&name).await?;
+    lock(&state.app.indexes).remove(&name);
     if !deleted {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -398,7 +386,7 @@ fn check_vector(index: &Index, vector: &[f32]) -> Result<(), String> {
 /// `POST /indexes/{name}/documents`: store documents, each replacing any with the same key. Only
 /// the fields the settings name are kept.
 async fn upsert(
-    State(state): Shared,
+    Extension(state): Shared,
     Path(name): Path<String>,
     Json(body): Json<Upsert>,
 ) -> ApiResult<Json<Value>> {
@@ -427,7 +415,7 @@ async fn upsert(
         });
     }
     let count = documents.len();
-    state.lexicon.upsert(index, documents).await?;
+    state.app.lexicon.upsert(index, documents).await?;
 
     Ok(Json(json!({ "upserted": count })))
 }
@@ -440,7 +428,7 @@ struct Keys {
 
 /// `POST /indexes/{name}/documents/delete`: remove the documents with the keys.
 async fn delete_documents(
-    State(state): Shared,
+    Extension(state): Shared,
     Path(name): Path<String>,
     Json(body): Json<Keys>,
 ) -> ApiResult<Json<Value>> {
@@ -449,15 +437,15 @@ async fn delete_documents(
         check_key(key).map_err(invalid)?;
     }
     let count = body.keys.len();
-    state.lexicon.delete(&loaded.index, body.keys).await?;
+    state.app.lexicon.delete(&loaded.index, body.keys).await?;
 
     Ok(Json(json!({ "deleted": count })))
 }
 
 /// `DELETE /indexes/{name}/documents`: remove every document, keeping the settings.
-async fn flush(State(state): Shared, Path(name): Path<String>) -> ApiResult<Json<Value>> {
+async fn flush(Extension(state): Shared, Path(name): Path<String>) -> ApiResult<Json<Value>> {
     let loaded = state.load(&name).await?;
-    state.lexicon.flush(&loaded.index).await?;
+    state.app.lexicon.flush(&loaded.index).await?;
 
     Ok(Json(json!({ "flushed": true })))
 }
@@ -529,7 +517,7 @@ struct SortRequest {
 /// `POST /indexes/{name}/search`: the keys of the documents that match, in order, with how many
 /// match in all and each hit's score.
 async fn search(
-    State(state): Shared,
+    Extension(state): Shared,
     Path(name): Path<String>,
     Json(body): Json<SearchRequest>,
 ) -> ApiResult<Json<Value>> {
@@ -630,7 +618,7 @@ async fn search(
         offset: body.offset,
         limit: body.limit,
     };
-    let results = state.lexicon.search(index, &query).await?;
+    let results = state.app.lexicon.search(index, &query).await?;
 
     Ok(Json(json!({
         "keys": results.keys,

@@ -5,18 +5,23 @@
 //! A write's response returns once its log file is stored, so a server that stops, restarts, or
 //! moves loses nothing: the next one loads the indexes from the storage. Only one server should
 //! use a storage location at a time, because its compaction lock lives in its memory.
+//!
+//! A server holds apps, each a namespace of indexes with its own keys, stored as
+//! `{path}/apps/{app}.json` and `{path}/indexes/{app}/`. See [`apps`](crate::Record).
 
 mod api;
+mod apps;
 mod host;
 pub mod storage;
 
 use std::sync::Arc;
 
 use axum::Router;
-use lexicon_engine::{Lexicon, Options};
+use lexicon_engine::{Lexicon, Options, Result};
 use tokio_util::task::TaskTracker;
 
 pub use api::{FieldSettings, Settings};
+pub use apps::{DEFAULT_APP, Record, valid_name};
 pub use host::ServerHost;
 pub use storage::ObjectStorage;
 
@@ -26,9 +31,9 @@ pub struct Config {
     pub path: String,
     /// How many log files an index collects before the engine compacts them into a segment.
     pub compact_after: usize,
-    /// The key every request but `/health` must send as `Authorization: Bearer {key}`, or `None`
-    /// to accept any request.
-    pub api_key: Option<String>,
+    /// A key that opens the default app, for a server with one app, or `None` to open the
+    /// default app to requests without a key. Other apps' keys always work.
+    pub key: Option<String>,
 }
 
 impl Default for Config {
@@ -37,36 +42,59 @@ impl Default for Config {
         Self {
             path: options.path,
             compact_after: options.compact_after,
-            api_key: None,
+            key: None,
         }
     }
 }
 
-/// The server's routes, its engine, and the background work it waits for when it stops.
+/// The server's routes, its apps, and the background work it waits for when it stops.
 pub struct Server {
     pub router: Router,
-    pub lexicon: Arc<Lexicon>,
     pub tasks: TaskTracker,
+    apps: Arc<apps::Apps>,
 }
 
 impl Server {
     #[must_use]
     pub fn new(config: Config, storage: ObjectStorage) -> Self {
         let tasks = TaskTracker::new();
-        let lexicon = Arc::new(Lexicon::new(
-            Options {
-                path: config.path.clone(),
-                compact_after: config.compact_after,
-            },
+        let apps = Arc::new(apps::Apps::new(
             storage.clone(),
-            ServerHost::new(tasks.clone()),
+            &config.path,
+            config.compact_after,
+            tasks.clone(),
+            config.key,
         ));
-        let router = api::router(Arc::clone(&lexicon), storage, config.path, config.api_key);
+        let router = api::router(Arc::clone(&apps), storage);
 
         Self {
             router,
-            lexicon,
             tasks,
+            apps,
         }
+    }
+
+    /// The engine that holds the app `name`'s indexes.
+    #[must_use]
+    pub fn lexicon(&self, app: &str) -> Arc<Lexicon> {
+        Arc::clone(&self.apps.app(app).lexicon)
+    }
+
+    /// Read every app's writes stored without this server, and compact what's due.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage can't be read or written, after refreshing the other apps.
+    pub async fn refresh(&self) -> Result<()> {
+        self.apps.refresh().await
+    }
+
+    /// Add a key to the app `name`, creating the app when it's missing, and return the key.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, or when the storage can't be read or written.
+    pub async fn create_key(&self, app: &str) -> Result<String> {
+        self.apps.create_key(app).await
     }
 }
