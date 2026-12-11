@@ -3,8 +3,9 @@
 //! language.
 //!
 //! A write's response returns once its log file is stored, so a server that stops, restarts, or
-//! moves loses nothing: the next one loads the indexes from the storage. Only one server should
-//! use a storage location at a time, because its compaction lock lives in its memory.
+//! moves loses nothing: the next one loads the indexes from the storage. Compaction takes a lock
+//! file in the storage, so two servers that briefly share it, such as during a deploy, never
+//! compact the same index at once.
 //!
 //! A server holds apps, each a namespace of indexes with its own keys, stored as
 //! `{path}/apps/{app}.json` and `{path}/indexes/{app}/`. See [`apps`](crate::Record).

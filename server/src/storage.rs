@@ -24,6 +24,12 @@ impl ObjectStorage {
         Self(store)
     }
 
+    /// The object store itself.
+    #[must_use]
+    pub fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.0)
+    }
+
     /// The store `url` names:
     ///
     /// - `s3://bucket` or `s3://bucket/prefix`: an S3-compatible bucket, configured by the usual

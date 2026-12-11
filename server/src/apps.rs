@@ -136,7 +136,11 @@ impl Apps {
                         compact_after: self.compact_after,
                     },
                     self.storage.clone(),
-                    ServerHost::new(self.tasks.clone()),
+                    ServerHost::new(
+                        self.tasks.clone(),
+                        self.storage.store(),
+                        &self.join("locks"),
+                    ),
                 )),
                 path,
                 indexes: Mutex::new(HashMap::new()),

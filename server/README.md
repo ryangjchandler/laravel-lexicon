@@ -2,7 +2,7 @@
 
 The Lexicon search engine as an HTTP server, for applications in any language. It keeps each index in memory, answers searches without touching storage, and stores every write on object storage before it responds. Restarting or moving the server loses nothing, because the next one loads its indexes from storage.
 
-Run one server per storage location. Its compaction lock lives in memory, so two servers on the same bucket could compact the same index at once.
+Run one server per storage location. Two servers may share one briefly, such as while a deploy replaces one with the other: compaction takes a lock file in the storage, `{LEXICON_PATH}/locks/`, created only if it's missing, so they never compact the same index at once. A lock left by a server that stopped mid-compaction expires after five minutes. On S3, the lock relies on conditional writes, which AWS S3, Cloudflare R2, and MinIO support.
 
 ## Running it
 
