@@ -9,11 +9,17 @@
 // - `config.rs`: configuration sections, read from environment variables.
 // - `provider.rs`: the service provider that registers everything below with the application.
 // - `engine/`: the search engine, its in-memory index, and its storage format.
+// - `http/`, `routes/`: the dashboard's handlers, middleware, and routes.
+// - `services/`: the dashboard's gate.
 
 mod config;
 mod engine;
+pub mod http;
 mod provider;
+mod routes;
+mod services;
 
 pub use config::LexiconConfig;
-pub use engine::Lexicon;
+pub use engine::{IndexStats, Lexicon, SegmentStats};
 pub use provider::LexiconServiceProvider;
+pub use services::dashboard::{Dashboard, DashboardGate};

@@ -12,6 +12,7 @@ keywords = ["laravel", "search", "full-text", "bm25"]
 categories = ["text-processing", "web-programming"]
 include = [
     "src/**",
+    "resources/**",
     "Cargo.toml",
     "README.md",
     "LICENSE.md",

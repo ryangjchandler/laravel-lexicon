@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Lexicon</title>
+<style>
+  :root {
+    --bg: #f3f4f6; --panel: #fff; --text: #1f2937; --muted: #6b7280; --line: #e5e7eb;
+    --accent: #e11d48; --accent-soft: #ffe4e6; --ok: #16a34a; --warn: #d97706; --bar: #f3f4f6;
+    --shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 1px 2px rgba(0, 0, 0, .04);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1014; --panel: #18191f; --text: #f3f4f6; --muted: #9ca3af; --line: #2a2c35; --accent-soft: #3b0d1a; --bar: #23252d; --shadow: none; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: inherit; text-decoration: none; }
+  code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  .topbar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; height: 60px; padding: 0 24px; background: var(--panel); border-bottom: 1px solid var(--line); box-shadow: var(--shadow); }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
+  .brand svg { width: 26px; height: 26px; color: var(--accent); }
+  .pill { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .pill.ok .dot { background: var(--ok); }
+  .pill.error { color: var(--accent); }
+  .pill.error .dot { background: var(--accent); }
+
+  .layout { display: flex; gap: 24px; max-width: 1320px; margin: 0 auto; padding: 24px; }
+  .sidebar { flex: none; width: 180px; }
+  .sidebar nav { position: sticky; top: 84px; display: flex; flex-direction: column; gap: 2px; }
+  .sidebar a { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; color: var(--muted); font-weight: 500; }
+  .sidebar a:hover { color: var(--text); background: var(--panel); }
+  .sidebar a.active { color: var(--accent); background: var(--panel); box-shadow: var(--shadow); }
+  .sidebar svg { flex: none; width: 18px; height: 18px; }
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 24px; }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
+  .card-head { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  .card-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .card-head .aside { margin-left: auto; color: var(--muted); font-size: 13px; }
+  .card-head a.aside { color: var(--accent); font-weight: 500; }
+  .crumbs { color: var(--muted); font-size: 13px; margin-bottom: -12px; }
+  .crumbs a { color: var(--accent); font-weight: 500; }
+  .title { margin: 0; font-size: 22px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .stat { min-width: 0; padding: 18px 20px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .stat:nth-child(4n) { border-right: none; }
+  .stat:nth-last-child(-n+4) { border-bottom: none; }
+  .stat .label { color: var(--muted); font-size: 13px; }
+  .stat .value { margin-top: 2px; font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stats.small .value { font-size: 16px; }
+  .stat .sub { color: var(--muted); font-size: 12px; }
+  .meter { height: 6px; margin-top: 8px; background: var(--bar); border-radius: 3px; overflow: hidden; }
+  .meter div { height: 100%; background: var(--ok); }
+  .meter div.warn { background: var(--warn); }
+  .meter div.high { background: var(--accent); }
+
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 10px 16px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
+  tbody tr:last-child td { border-bottom: none; }
+  th { color: var(--muted); font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; background: var(--bar); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.link { cursor: pointer; }
+  tr.link:hover td { background: var(--bar); }
+  td.name { font-weight: 600; }
+  .badge { display: inline-block; padding: 0 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; vertical-align: 1px; }
+  .tag { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 10px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .empty { padding: 32px 20px; text-align: center; color: var(--muted); }
+  .note { padding: 20px; }
+
+  .charts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 24px; }
+  .chart { padding: 16px 20px 20px; }
+  .chart-meta { display: flex; justify-content: space-between; margin-bottom: 8px; color: var(--muted); font-size: 13px; }
+  .chart-meta strong { color: var(--text); font-size: 18px; }
+  .chart svg { display: block; width: 100%; height: 160px; }
+  .chart polygon { fill: var(--accent-soft); }
+  .chart polyline { fill: none; stroke: var(--accent); stroke-width: 2; }
+
+  @media (max-width: 860px) {
+    .layout { flex-direction: column; gap: 16px; padding: 16px; }
+    .sidebar { width: auto; }
+    .sidebar nav { position: static; flex-direction: row; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .stat:nth-child(2n) { border-right: none; }
+    .stat:nth-last-child(-n+4) { border-bottom: 1px solid var(--line); }
+    .stat:nth-last-child(-n+2) { border-bottom: none; }
+    .charts { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/><path d="M8 8.5h5M8 12.5h3"/></svg>
+    Lexicon
+  </a>
+  <div class="pill" id="status"><span class="dot"></span><span>Connecting…</span></div>
+</header>
+<div class="layout">
+  <aside class="sidebar">
+    <nav>
+      <a href="#/" data-page="dashboard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+        Dashboard
+      </a>
+      <a href="#/indexes" data-page="indexes">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+        Indexes
+      </a>
+      <a href="#/metrics" data-page="metrics">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>
+        Metrics
+      </a>
+    </nav>
+  </aside>
+  <main id="view"></main>
+</div>
+<script>
+const STATS_URL = "__LEXICON_STATS_URL__";
+const POLL_MS = 5000;
+// Ten minutes of samples for the metrics charts...
+const KEEP = 120;
+const samples = [];
+let last = null;
+let error = null;
+
+const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const num = (n) => Number(n).toLocaleString();
+const sum = (list, f) => list.reduce((total, item) => total + f(item), 0);
+const bytes = (n) => {
+  if (n == null) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(1)) + " " + units[i];
+};
+const ms = (n) => !n ? "—" : n < 1 ? (n * 1000).toFixed(0) + " µs" : n.toFixed(2) + " ms";
+const ago = (t) => {
+  if (!t) return "never";
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  if (s < 86400) return Math.round(s / 3600) + "h ago";
+  return Math.round(s / 86400) + "d ago";
+};
+const size = (index) => sum(index.segments, (s) => s.bytes) + index.pending_bytes;
+const ULID = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const ulidTime = (id) => {
+  let t = 0;
+  for (const c of id.slice(0, 10).toUpperCase()) {
+    const v = ULID.indexOf(c);
+    if (v < 0) return null;
+    t = t * 32 + v;
+  }
+  return t;
+};
+
+function totals(stats) {
+  const loaded = stats.indexes.filter((i) => i.loaded);
+  const searches = sum(loaded, (i) => i.searches);
+  const micros = sum(loaded, (i) => i.searches * i.average_search_ms * 1000);
+  return {
+    loaded, searches, micros,
+    average: searches ? micros / searches / 1000 : 0,
+    documents: sum(loaded, (i) => i.documents),
+    stored: sum(loaded, size),
+    segments: sum(loaded, (i) => i.segments.length),
+    writes: sum(loaded, (i) => i.writes),
+    pending: sum(loaded, (i) => i.pending_writes),
+  };
+}
+
+// Rates between consecutive polls. A process that restarted counts from zero again...
+function series() {
+  const points = [];
+  for (let i = 1; i < samples.length; i++) {
+    const a = samples[i - 1], b = samples[i];
+    const minutes = (b.t - a.t) / 60000;
+    const searches = Math.max(0, b.searches - a.searches);
+    const micros = Math.max(0, b.micros - a.micros);
+    points.push({
+      t: b.t,
+      searches: searches / minutes,
+      average: searches ? micros / searches / 1000 : 0,
+      writes: Math.max(0, b.writes - a.writes) / minutes,
+      memory: b.memory,
+    });
+  }
+  return points;
+}
+
+function stat(label, value, sub, ratio) {
+  let meter = "";
+  if (ratio != null) {
+    const level = ratio > 0.85 ? "high" : ratio > 0.7 ? "warn" : "";
+    meter = `<div class="meter"><div class="${level}" style="width:${Math.min(100, ratio * 100).toFixed(1)}%"></div></div>`;
+  }
+  return `<div class="stat"><div class="label">${esc(label)}</div><div class="value" title="${esc(value)}">${esc(value)}</div><div class="sub">${esc(sub)}</div>${meter}</div>`;
+}
+
+const tags = (list) => list.length ? list.map((t) => `<span class="tag">${esc(t)}</span>`).join("") : '<span class="muted">None</span>';
+const href = (name) => "#/indexes/" + encodeURIComponent(name);
+
+function indexTable(indexes) {
+  if (!indexes.length) {
+    return '<div class="empty">No indexes yet. Make a model searchable, then run <code>laravel search:import</code>.</div>';
+  }
+  const rows = indexes.map((i) => {
+    const cells = i.loaded
+      ? `<td class="num">${num(i.documents)}</td><td class="num">${num(i.segments.length)}</td><td class="num">${bytes(size(i))}</td>
+         <td class="num">${num(i.pending_writes)}</td><td class="num">${num(i.searches)}</td><td class="num">${ms(i.average_search_ms)}</td><td>${ago(i.compacted_at)}</td>`
+      : '<td colspan="7" class="muted">Not loaded in this process</td>';
+    return `<tr class="link" data-href="${href(i.name)}"><td class="name">${esc(i.name)}${i.dimensions ? ' <span class="badge">Semantic</span>' : ""}</td>${cells}</tr>`;
+  }).join("");
+  return `<div class="scroll"><table><thead><tr>
+    <th>Index</th><th class="num">Documents</th><th class="num">Segments</th><th class="num">Size</th>
+    <th class="num">Pending writes</th><th class="num">Searches</th><th class="num">Avg search</th><th>Last compaction</th>
+  </tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function dashboard() {
+  const t = totals(last);
+  const memory = last.memory;
+  const rate = series().at(-1);
+  const config = last.config;
+  return `
+  <div class="card">
+    <div class="card-head"><h2>Overview</h2><span class="aside">This process, since it started</span></div>
+    <div class="stats">
+      ${stat("Searches", num(t.searches), rate ? `${num(Math.round(rate.searches))} per minute now` : "Since this process started")}
+      ${stat("Average search", ms(t.average), "Across every index")}
+      ${stat("Writes", num(t.writes), "Upserts, deletions, and flushes")}
+      ${stat("Pending writes", num(t.pending), t.pending ? "Waiting for compaction" : "Every write is compacted")}
+      ${stat("Indexes", num(last.indexes.length), `${num(t.loaded.length)} loaded in this process`)}
+      ${stat("Documents", num(t.documents), "In loaded indexes")}
+      ${stat("Stored", bytes(t.stored), `${num(t.segments)} segments on the ${config.disk} disk`)}
+      ${stat("Memory", bytes(memory.resident_bytes),
+        memory.limit_bytes ? `Of the ${bytes(memory.limit_bytes)} limit` : "Resident in this process",
+        memory.limit_bytes && memory.resident_bytes ? memory.resident_bytes / memory.limit_bytes : null)}
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-head"><h2>Indexes</h2><a class="aside" href="#/indexes">View all</a></div>
+    ${indexTable(last.indexes)}
+  </div>
+  <div class="card">
+    <div class="card-head"><h2>Configuration</h2></div>
+    <div class="stats small">
+      ${stat("Disk", config.disk, "LEXICON_DISK")}
+      ${stat("Path", config.path, "LEXICON_PATH")}
+      ${stat("Refresh", `Every ${config.refresh_every_seconds}s`, "LEXICON_REFRESH_EVERY")}
+      ${stat("Compaction", `After ${num(config.compact_after)} writes`, "LEXICON_COMPACT_AFTER")}
+    </div>
+  </div>`;
+}
+
+function indexesPage() {
+  const loaded = last.indexes.filter((i) => i.loaded).length;
+  return `
+  <div class="card">
+    <div class="card-head"><h2>Indexes</h2><span class="aside">${num(last.indexes.length)} on the disk or in memory, ${num(loaded)} loaded</span></div>
+    ${indexTable(last.indexes)}
+  </div>`;
+}
+
+function indexPage(name) {
+  const index = last.indexes.find((i) => i.name === name);
+  const crumbs = `<div class="crumbs"><a href="#/indexes">Indexes</a> / ${esc(name)}</div>`;
+  if (!index) {
+    return `${crumbs}<div class="card"><div class="empty">There's no index named <strong>${esc(name)}</strong>.</div></div>`;
+  }
+  const title = `<h1 class="title">${esc(index.name)}${index.dimensions ? ' <span class="badge">Semantic</span>' : ""}</h1>`;
+  if (!index.loaded) {
+    return `${crumbs}${title}<div class="card"><div class="note">This process hasn't loaded <strong>${esc(index.name)}</strong> yet. It loads on the first search or write, and its numbers appear here then.</div></div>`;
+  }
+  const segments = index.segments.length
+    ? `<div class="scroll"><table><thead><tr><th>Segment</th><th class="num">Documents</th><th class="num">Replaced</th><th class="num">Size</th><th>Written</th></tr></thead><tbody>${
+        index.segments.map((s) => `<tr><td><code>${esc(s.id)}</code></td><td class="num">${num(s.documents)}</td><td class="num">${num(s.slots - s.documents)}</td><td class="num">${bytes(s.bytes)}</td><td>${ago(ulidTime(s.id))}</td></tr>`).join("")
+      }</tbody></table></div>`
+    : '<div class="empty">No segments yet. Every document is in writes that the next compaction stores as a segment.</div>';
+  return `${crumbs}${title}
+  <div class="card">
+    <div class="card-head"><h2>Overview</h2></div>
+    <div class="stats">
+      ${stat("Documents", num(index.documents), "Current documents")}
+      ${stat("Segments", num(index.segments.length), "Listed by the newest manifest")}
+      ${stat("Stored", bytes(size(index)), "Segments and pending writes")}
+      ${stat("Last compaction", ago(index.compacted_at), index.compacted_at ? new Date(index.compacted_at).toLocaleString() : "Not compacted yet")}
+      ${stat("Searches", num(index.searches), "By this process")}
+      ${stat("Average search", ms(index.average_search_ms), "By this process")}
+      ${stat("Writes", num(index.writes), "By this process")}
+      ${stat("Pending writes", num(index.pending_writes), bytes(index.pending_bytes) + " waiting for compaction")}
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-head"><h2>Fields</h2></div>
+    <div class="stats small">
+      <div class="stat"><div class="label">Text</div><div>${tags(index.text_fields)}</div></div>
+      <div class="stat"><div class="label">Filterable and sortable</div><div>${tags(index.columns)}</div></div>
+      <div class="stat"><div class="label">Embeddings</div><div>${index.dimensions ? num(index.dimensions) + " dimensions" : '<span class="muted">None</span>'}</div></div>
+      <div class="stat"><div class="label">Fields marked</div><div>${num(new Set([...index.text_fields, ...index.columns]).size)}</div></div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-head"><h2>Segments</h2><span class="aside">Replaced documents leave on the next merge</span></div>
+    ${segments}
+  </div>`;
+}
+
+function chart(title, values, format) {
+  let body;
+  if (values.length < 2) {
+    body = `<div class="empty">Collecting a sample every ${POLL_MS / 1000} seconds…</div>`;
+  } else {
+    const W = 600, H = 160, P = 4;
+    const peak = Math.max(...values);
+    const max = peak || 1;
+    const x = (i) => (i / (values.length - 1)) * W;
+    const y = (v) => H - P - (v / max) * (H - 2 * P);
+    const line = values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+    body = `<div class="chart">
+      <div class="chart-meta"><span>Now <strong>${format(values.at(-1))}</strong></span><span>Peak ${format(peak)}</span></div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polygon points="0,${H} ${line} ${W},${H}"/><polyline points="${line}" vector-effect="non-scaling-stroke"/></svg>
+    </div>`;
+  }
+  return `<div class="card"><div class="card-head"><h2>${esc(title)}</h2></div>${body}</div>`;
+}
+
+function metrics() {
+  const points = series();
+  const minutes = points.length ? Math.max(1, Math.round((points.at(-1).t - samples[0].t) / 60000)) : 0;
+  return `
+  <div class="card"><div class="note muted">These charts show this process from the moment you opened this page${points.length ? `, ${minutes} minute${minutes === 1 ? "" : "s"} ago` : ""}. They keep the last ten minutes.</div></div>
+  <div class="charts">
+    ${chart("Searches per minute", points.map((p) => p.searches), (v) => num(Math.round(v)))}
+    ${chart("Average search time", points.map((p) => p.average), ms)}
+    ${chart("Writes per minute", points.map((p) => p.writes), (v) => num(Math.round(v)))}
+    ${chart("Memory", points.map((p) => p.memory), bytes)}
+  </div>`;
+}
+
+function route() {
+  const [page, ...rest] = location.hash.replace(/^#\/?/, "").split("/");
+  return { page: page || "dashboard", name: rest.length ? decodeURIComponent(rest.join("/")) : null };
+}
+
+function render() {
+  const { page, name } = route();
+  for (const link of document.querySelectorAll(".sidebar a")) {
+    link.classList.toggle("active", link.dataset.page === page);
+  }
+  const view = document.getElementById("view");
+  if (!last) {
+    view.innerHTML = `<div class="card"><div class="empty">${error ? "Couldn't load stats: " + esc(error) : "Loading…"}</div></div>`;
+    return;
+  }
+  const pages = { dashboard, indexes: name ? () => indexPage(name) : indexesPage, metrics };
+  view.innerHTML = (pages[page] || dashboard)();
+  document.title = (name || { indexes: "Indexes", metrics: "Metrics" }[page] || "Dashboard") + " · Lexicon";
+}
+
+let polling = false;
+
+async function poll() {
+  // One request at a time, and none while the tab is in the background...
+  if (polling || document.hidden) return;
+  polling = true;
+  const status = document.getElementById("status");
+  try {
+    const response = await fetch(STATS_URL, { headers: { accept: "application/json" }, credentials: "same-origin" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    last = await response.json();
+    error = null;
+    const t = totals(last);
+    samples.push({ t: Date.now(), searches: t.searches, micros: t.micros, writes: t.writes, memory: last.memory.resident_bytes || 0 });
+    if (samples.length > KEEP) samples.shift();
+    status.className = "pill ok";
+    status.lastElementChild.textContent = "Updated " + new Date().toLocaleTimeString();
+  } catch (failure) {
+    error = failure.message;
+    status.className = "pill error";
+    status.lastElementChild.textContent = "Couldn't load stats: " + failure.message;
+  } finally {
+    polling = false;
+  }
+  render();
+}
+
+document.addEventListener("click", (event) => {
+  if (event.target.closest("a")) return;
+  const row = event.target.closest("tr[data-href]");
+  if (row) location.hash = row.dataset.href;
+});
+document.addEventListener("visibilitychange", poll);
+window.addEventListener("hashchange", () => { render(); window.scrollTo(0, 0); });
+
+render();
+poll();
+setInterval(poll, POLL_MS);
+</script>
+</body>
+</html>

@@ -89,6 +89,32 @@ Lexicon compares every document's embedding, so filters, `min_similarity`, and p
 
 When you add embeddings to a model, upgrade every process to Lexicon 0.2 or later first, because Lexicon 0.1 can't read an index with embeddings.
 
+## Dashboard
+
+Lexicon's dashboard, at `/lexicon`, shows each index's documents, segments, fields, size on the disk, and writes waiting for compaction, along with how many searches this process ran, how long they took, and its memory. Its Metrics page charts searches, search time, writes, and memory while it's open. It reads the process that answers the request, so on a deploy with several servers, each shows its own searches and memory.
+
+In the `local` environment, anyone may open it. Elsewhere, it answers `403` until you register a gate in `src/app.rs` that decides who may:
+
+```rust
+use laravel::http::Request;
+use laravel_lexicon::{Dashboard, DashboardGate};
+
+struct Admins;
+
+impl DashboardGate for Admins {
+    async fn allows(&self, request: &Request) -> laravel::Result<bool> {
+        let user: Option<User> = request.user().await?;
+
+        Ok(user.is_some_and(|user| user.email == "taylor@laravel.com"))
+    }
+}
+
+Application::configure()
+    .with_services(|app| {
+        app.instance(Dashboard::gate(Admins));
+    })
+```
+
 ## Production
 
 **Store the index on object storage.** A container's disk is wiped on every deploy, so outside the `local` and `testing` environments, Lexicon refuses to boot on a local disk. On Laravel Cloud, attach a bucket as your default disk and Lexicon uses it automatically. Elsewhere, set `FILESYSTEM_DISK` or `LEXICON_DISK`, such as `LEXICON_DISK=s3`. On a single long-lived server, you may set `LEXICON_ALLOW_LOCAL_DISK=true` instead.
@@ -106,6 +132,7 @@ When you add embeddings to a model, upgrade every process to Lexicon 0.2 or late
 | `LEXICON_REFRESH_EVERY` | `1` | How often, in seconds, each process picks up other processes' writes. |
 | `LEXICON_COMPACT_AFTER` | `100` | How many writes an index collects before Lexicon compacts them. |
 | `LEXICON_ALLOW_LOCAL_DISK` | `false` | Allow a local disk outside `local` and `testing`. |
+| `LEXICON_DASHBOARD_PATH` | `lexicon` | The URI of the dashboard. |
 
 ## Limits
 

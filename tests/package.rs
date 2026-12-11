@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use laravel::config::filesystems::{Filesystems, LocalDisk};
 use laravel::db::Vector;
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::Request;
 use laravel::model::{create, model, update};
 use laravel::search::{self, Searchable};
 use laravel::testing::prelude::*;
-use laravel_lexicon::{LexiconConfig, LexiconServiceProvider};
+use laravel_lexicon::{Dashboard, DashboardGate, Lexicon, LexiconConfig, LexiconServiceProvider};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
@@ -1080,4 +1081,102 @@ async fn merges_and_new_marks_keep_embeddings() -> laravel::Result<()> {
     assert_eq!(found, pasta);
 
     Ok(())
+}
+
+/// Opens the dashboard to requests that carry an `x-admin` header.
+struct Admins;
+
+impl DashboardGate for Admins {
+    async fn allows(&self, request: &Request) -> laravel::Result<bool> {
+        Ok(request.header("x-admin").is_some())
+    }
+}
+
+#[laravel::test]
+async fn the_dashboard_opens_only_to_requests_its_gate_allows() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage).create();
+
+    // Without a gate, only `local` opens it, and tests run in `testing`...
+    app.get("/lexicon").await.assert_forbidden();
+    app.get("/lexicon/api/stats").await.assert_forbidden();
+
+    // An application registers its gate in `with_services`...
+    let app = configure(&storage)
+        .with_services(|app| {
+            app.instance(Dashboard::gate(Admins));
+        })
+        .create();
+    app.get("/lexicon/api/stats").await.assert_forbidden();
+    app.get("/lexicon")
+        .header("x-admin", "1")
+        .await
+        .assert_ok()
+        .assert_see("/lexicon/api/stats");
+
+    // `refresh_database` refuses `local`, so this application has no database...
+    let root = storage.0.clone();
+    let local = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "local"),
+            ("SEARCH_ENGINE", "lexicon"),
+            ("LEXICON_DISK", "lexicon"),
+        ])
+        .with_config(move |config, _| {
+            config
+                .section_mut::<Filesystems>()
+                .add_disk("lexicon", LocalDisk::new(root));
+        })
+        .with_providers(|providers| {
+            providers.add(LexiconServiceProvider);
+        })
+        .create();
+    local.get("/lexicon/api/stats").await.assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_dashboard_reports_each_index() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage)
+        .with_envs([
+            ("LEXICON_COMPACT_AFTER", "2"),
+            ("LEXICON_DASHBOARD_PATH", "/admin/search/"),
+        ])
+        .create();
+    app.swap(Dashboard::gate(Admins));
+    app.scope(async || {
+        let carbonara = post("Carbonara", "Guanciale.", "pasta", 1).await?;
+        post("Ramen", "Broth.", "soup", 1).await?;
+        post("Scones", "Butter.", "bread", 1).await?;
+        carbonara.delete().await?;
+        Post::search("ramen").keys().await?;
+        app.resolve::<Lexicon>().await.refresh().await?;
+
+        app.get("/lexicon/api/stats")
+            .header("x-admin", "1")
+            .await
+            .assert_not_found();
+        app.get("/admin/search/api/stats")
+            .header("x-admin", "1")
+            .await
+            .assert_ok()
+            .assert_json_path("indexes.0.name", "posts")
+            .assert_json_path("indexes.0.loaded", true)
+            .assert_json_path("indexes.0.documents", 2)
+            .assert_json_path("indexes.0.searches", 1)
+            .assert_json_path("indexes.0.writes", 4)
+            .assert_json_path_where("indexes.0.segments", |segments: Vec<serde_json::Value>| {
+                !segments.is_empty()
+                    && segments
+                        .iter()
+                        .all(|segment| segment["bytes"].as_u64().is_some_and(|bytes| bytes > 0))
+            })
+            .assert_json_path("config.disk", "lexicon");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
 }

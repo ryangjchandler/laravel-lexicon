@@ -21,14 +21,15 @@ mod codec;
 mod collection;
 mod column;
 mod segment;
+mod stats;
 mod terms;
 mod text;
 mod vector;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use laravel::search::{Document, EMBEDDING_COLUMN, Engine, Hits, Index, Search};
 use laravel::storage::{self, Disk, NotFound};
@@ -41,6 +42,7 @@ use ulid::{Generator, Ulid};
 use self::codec::corrupt;
 use self::collection::{Change, Collection};
 use self::segment::{Builder, DocsWriter, Schema, Segment};
+pub use self::stats::{IndexStats, SegmentStats};
 use self::vector::Embedding;
 use crate::LexiconConfig;
 
@@ -97,6 +99,8 @@ pub struct Lexicon {
     config: LexiconConfig,
     indexes: Mutex<HashMap<String, Arc<Shard>>>,
     versions: Mutex<Generator>,
+    /// What the dashboard remembers between requests, so it rarely reads the disk.
+    dashboard: stats::Cache,
 }
 
 /// One loaded index.
@@ -111,6 +115,11 @@ struct Shard {
     compacting: tokio::sync::Mutex<()>,
     /// Whether a write has scheduled a background compaction that hasn't finished.
     scheduled: AtomicBool,
+    /// How many searches and writes this process ran on the index, and the searches' total time
+    /// in microseconds, for the dashboard.
+    searches: AtomicU64,
+    search_micros: AtomicU64,
+    writes: AtomicU64,
 }
 
 struct State {
@@ -160,6 +169,7 @@ impl Lexicon {
             config,
             indexes: Mutex::new(HashMap::new()),
             versions: Mutex::new(Generator::new()),
+            dashboard: stats::Cache::default(),
         }
     }
 
@@ -226,6 +236,9 @@ impl Lexicon {
                         refreshing: tokio::sync::Mutex::new(()),
                         compacting: tokio::sync::Mutex::new(()),
                         scheduled: AtomicBool::new(false),
+                        searches: AtomicU64::new(0),
+                        search_micros: AtomicU64::new(0),
+                        writes: AtomicU64::new(0),
                     })
                 }),
         );
@@ -248,6 +261,7 @@ impl Lexicon {
             .put(&format!("{}/log/{file}", self.dir(&index.name)), bytes)
             .await?;
 
+        shard.writes.fetch_add(1, Ordering::Relaxed);
         let due = {
             let mut state = write(&shard.state);
             state.collection.apply(version, &change);
@@ -709,19 +723,27 @@ impl Engine for LexiconEngine {
     async fn search(&self, index: &Index, search: &Search) -> laravel::Result<Hits> {
         let plan = collection::plan(index, search)?;
         let shard = self.0.shard(index).await?;
+        let started = Instant::now();
 
         // Most searches share the lock; the first search after new words reach the memtable
         // puts them in order under the exclusive one...
-        {
+        let found = {
             let state = read(&shard.state);
-            if state.collection.ready(search) {
-                let (keys, total, raw) = state.collection.search(index, search, &plan);
-                return Ok(Hits::new(keys, total).raw(raw));
-            }
-        }
-        let mut state = write(&shard.state);
-        state.collection.prepare();
-        let (keys, total, raw) = state.collection.search(index, search, &plan);
+            state
+                .collection
+                .ready(search)
+                .then(|| state.collection.search(index, search, &plan))
+        };
+        let (keys, total, raw) = found.unwrap_or_else(|| {
+            let mut state = write(&shard.state);
+            state.collection.prepare();
+            state.collection.search(index, search, &plan)
+        });
+        shard.searches.fetch_add(1, Ordering::Relaxed);
+        shard.search_micros.fetch_add(
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
 
         Ok(Hits::new(keys, total).raw(raw))
     }
@@ -739,6 +761,7 @@ impl Engine for LexiconEngine {
 
     async fn delete_index(&self, name: &str) -> laravel::Result<bool> {
         lock(&self.0.indexes).remove(name);
+        self.0.dashboard.forget_indexes();
         let disk = self.0.disk()?;
         let dir = self.0.dir(name);
         if !disk.directory_exists(&dir).await? {

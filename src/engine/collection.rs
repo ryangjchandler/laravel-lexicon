@@ -324,6 +324,29 @@ impl Collection {
         self.memtable.iter().flatten().cloned().collect()
     }
 
+    /// How many current documents each segment holds, and how many the memtable holds.
+    pub(crate) fn documents(&self) -> (Vec<usize>, usize) {
+        let segments = self
+            .segments
+            .iter()
+            .zip(&self.live)
+            .map(|(segment, live)| {
+                live.iter()
+                    .zip(&segment.deleted)
+                    .filter(|(live, deleted)| **live && !**deleted)
+                    .count()
+            })
+            .collect();
+        let memtable = self
+            .memtable
+            .iter()
+            .flatten()
+            .filter(|entry| entry.fields.is_some())
+            .count();
+
+        (segments, memtable)
+    }
+
     /// Whether each slot of each segment holds its key's newest copy, which a merge of every
     /// segment keeps.
     pub(crate) fn live(&self) -> Vec<Vec<bool>> {

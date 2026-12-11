@@ -5,8 +5,9 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 
-use crate::LexiconConfig;
-use crate::engine::{Lexicon, LexiconEngine};
+use crate::engine::Lexicon;
+use crate::engine::LexiconEngine;
+use crate::{Dashboard, LexiconConfig, routes};
 
 /// Registers Lexicon with a Laravel application as the `lexicon` search engine, which
 /// `SEARCH_ENGINE=lexicon` chooses.
@@ -26,7 +27,9 @@ impl ServiceProvider for LexiconServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        let refresh_every = app.config().section::<LexiconConfig>().refresh_every;
+        let config = app.config().section::<LexiconConfig>();
+        let refresh_every = config.refresh_every;
+        let dashboard_path = config.dashboard_path.clone();
 
         app.singleton(async |app| {
             Ok(Lexicon::new(
@@ -43,6 +46,11 @@ impl ServiceProvider for LexiconServiceProvider {
         app.ticks()
             .every(refresh_every, refresh)
             .name("lexicon-refresh");
+
+        // Open only in `local` until the application registers its own gate...
+        app.instance(Dashboard::default());
+        app.routing()
+            .web(move |route| routes::web::routes(route, &dashboard_path));
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

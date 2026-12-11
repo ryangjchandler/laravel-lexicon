@@ -30,4 +30,10 @@ pub struct LexiconConfig {
     /// is set.
     #[env("LEXICON_ALLOW_LOCAL_DISK", default = false)]
     pub allow_local_disk: bool,
+
+    /// The URI of the dashboard, which shows each index's documents, segments, size, and
+    /// searches. The `local` environment opens it to everyone; elsewhere, a
+    /// [`DashboardGate`](crate::DashboardGate) decides who sees it.
+    #[env("LEXICON_DASHBOARD_PATH", default = "lexicon")]
+    pub dashboard_path: String,
 }
