@@ -1201,3 +1201,98 @@ async fn the_dashboard_reports_each_index() -> laravel::Result<()> {
     })
     .await
 }
+
+#[laravel::test]
+async fn a_process_that_only_writes_keeps_the_index_on_the_disk() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let worker = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "3")
+        .create();
+    let loaded = async || -> laravel::Result<bool> {
+        let lexicon = worker.resolve::<Lexicon>().await;
+        let stats = worker.scope(async || lexicon.stats().await).await?;
+        Ok(stats.iter().any(|index| index.loaded))
+    };
+
+    // A queue worker that syncs posts stores each write without loading the index...
+    let mut ids = Vec::new();
+    for title in ["Risotto", "Paella"] {
+        ids.push(
+            worker
+                .scope(async || post(title, "Rice.", "rice", 1).await)
+                .await?
+                .id,
+        );
+    }
+    assert!(!loaded().await?);
+    worker.tick("lexicon-refresh").await?;
+    assert!(storage.files("lexicon/posts/segments").is_empty());
+
+    // ...compacts once its writes are due, keeping the index while it writes, and drops it
+    // once a refresh passes without a write...
+    ids.push(
+        worker
+            .scope(async || post("Arancini", "Rice.", "rice", 1).await)
+            .await?
+            .id,
+    );
+    worker.tick("lexicon-refresh").await?;
+    assert_eq!(manifest(&storage)["segments"].as_array().unwrap().len(), 1);
+    assert!(loaded().await?);
+    worker.tick("lexicon-refresh").await?;
+    assert!(!loaded().await?);
+    let mut found = fresh_search(&storage, "rice").await?;
+    found.sort_unstable();
+    assert_eq!(found, ids);
+
+    // ...while a process that searches keeps it.
+    let found = worker
+        .scope(async || Post::search("arancini").keys().await)
+        .await?;
+    assert_eq!(found, ids[2..]);
+    worker.tick("lexicon-refresh").await?;
+    assert!(loaded().await?);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_write_orders_after_writes_from_a_clock_that_runs_ahead() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage).create();
+    let soup = app
+        .scope(async || post("Soup", "Broth.", "soup", 1).await)
+        .await?;
+
+    // Another replica, its clock ten minutes ahead, renames the post...
+    let ahead = ulid::Ulid::from_parts(
+        ulid::Ulid::new().timestamp_ms() + 10 * 60 * 1000,
+        ulid::Ulid::new().random(),
+    );
+    let dir = storage.0.join("lexicon/posts");
+    let change = serde_json::json!({
+        "op": "upsert",
+        "documents": [[soup.id, {
+            "title": "Stew", "body": "Broth.", "category": "soup", "views": 1, "published": true,
+        }]],
+    });
+    std::fs::write(
+        dir.join(format!("log/{ahead}.json")),
+        serde_json::to_vec(&change).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("latest"), ahead.to_string()).unwrap();
+
+    // ...and an edit this replica makes after its next refresh still wins.
+    app.tick("lexicon-refresh").await?;
+    app.scope(async || {
+        let mut soup = soup.clone();
+        update!(soup { title: "Chowder" }).await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    assert_eq!(fresh_search(&storage, "chowder").await?, [soup.id]);
+    assert!(fresh_search(&storage, "stew").await?.is_empty());
+
+    Ok(())
+}

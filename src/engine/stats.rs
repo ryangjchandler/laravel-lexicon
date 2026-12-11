@@ -113,7 +113,7 @@ impl Lexicon {
         for name in names {
             let Some(shard) = shards
                 .iter()
-                .find(|(loaded, _)| *loaded == name)
+                .find(|(loaded, shard)| *loaded == name && read(&shard.state).loaded)
                 .map(|(_, shard)| shard)
             else {
                 stats.push(IndexStats {

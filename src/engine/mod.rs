@@ -105,12 +105,23 @@ struct Manifest {
 pub struct Lexicon {
     config: LexiconConfig,
     indexes: Mutex<HashMap<String, Arc<Shard>>>,
-    versions: Mutex<Generator>,
+    versions: Mutex<Clock>,
     /// What the dashboard remembers between requests, so it rarely reads the disk.
     dashboard: stats::Cache,
 }
 
-/// One loaded index.
+/// Makes versions: a hybrid clock, so a version is later than every version this process made and
+/// every version it has read from another process, even when that process's clock runs ahead.
+struct Clock {
+    generator: Generator,
+    /// The newest version this process made.
+    last: Ulid,
+    /// The newest version this process read from the disk.
+    seen: Ulid,
+}
+
+/// One index this process searched or wrote. A process that only writes, such as a queue worker,
+/// loads it only to compact.
 struct Shard {
     /// What the model's marks ask of the index, which a process's code fixes.
     schema: Schema,
@@ -127,6 +138,15 @@ struct Shard {
     searches: AtomicU64,
     search_micros: AtomicU64,
     writes: AtomicU64,
+    /// Whether this process searched the index, so it keeps the index loaded.
+    searched: AtomicBool,
+    /// The log files and bytes this process wrote while the index wasn't loaded, since it last
+    /// compacted, so a process that only writes compacts as it goes.
+    unloaded_writes: AtomicU64,
+    unloaded_bytes: AtomicU64,
+    /// `writes` as of the last refresh, so a refresh can tell whether this process stopped
+    /// writing.
+    writes_at_refresh: AtomicU64,
 }
 
 struct State {
@@ -179,7 +199,11 @@ impl Lexicon {
         Self {
             config,
             indexes: Mutex::new(HashMap::new()),
-            versions: Mutex::new(Generator::new()),
+            versions: Mutex::new(Clock {
+                generator: Generator::new(),
+                last: Ulid::nil(),
+                seen: Ulid::nil(),
+            }),
             dashboard: stats::Cache::default(),
         }
     }
@@ -198,6 +222,30 @@ impl Lexicon {
             .collect();
         let mut failure = None;
         for (name, shard) in shards {
+            let writes = shard.writes.load(Ordering::Acquire);
+            let idle = shard.writes_at_refresh.swap(writes, Ordering::AcqRel) == writes;
+            // An index this process only writes stays on the disk, until its writes are due,
+            // though its newest version still moves this process's clock...
+            if !read(&shard.state).loaded {
+                match self.disk() {
+                    Ok(disk) => match get(&disk, &format!("{}/latest", self.dir(&name))).await {
+                        Ok(Some(latest)) => self.observe_latest(&latest),
+                        Ok(None) => {}
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    },
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+                if self.writes_due(&shard)
+                    && let Err(error) = self.compact_written(&name, &shard).await
+                {
+                    failure.get_or_insert(error);
+                }
+                continue;
+            }
             let refreshed = match self.load(&name, &shard, false).await {
                 Ok(true) => self.compact(&name, &shard).await,
                 Ok(false) => Ok(()),
@@ -205,6 +253,10 @@ impl Lexicon {
             };
             if let Err(error) = refreshed {
                 failure.get_or_insert(error);
+            }
+            // ...and a process that stopped writing it, and never searched it, drops it.
+            if idle {
+                self.unload_unsearched(&shard).await;
             }
         }
 
@@ -229,24 +281,103 @@ impl Lexicon {
 
     /// Tell other processes' refreshes that the index changed, after a write or compaction stored
     /// its files.
-    async fn touch(&self, disk: &Disk, dir: &str) -> laravel::Result<()> {
-        disk.put(
-            &format!("{dir}/latest"),
-            self.version().to_string().into_bytes(),
-        )
-        .await
+    /// It names the write's version, or a new one for a compaction, so other processes'
+    /// clocks move past it.
+    async fn touch(&self, disk: &Disk, dir: &str, version: Ulid) -> laravel::Result<()> {
+        disk.put(&format!("{dir}/latest"), version.to_string().into_bytes())
+            .await
     }
 
-    /// A new version, later than every version this process made before.
+    /// A new version, later than every version this process made or read before.
     fn version(&self) -> Ulid {
-        lock(&self.versions)
-            .generate()
-            .unwrap_or_else(|_| Ulid::new())
+        let mut clock = lock(&self.versions);
+        let mut version = clock.generator.generate().unwrap_or_else(|_| Ulid::new());
+        if version <= clock.seen {
+            // A millisecond past another process's version, with new random bits, so two
+            // processes that read the same version don't make the same one...
+            version = Ulid::from_parts(clock.seen.timestamp_ms() + 1, Ulid::new().random());
+        }
+        if version <= clock.last {
+            version = clock.last.increment().unwrap_or(version);
+        }
+        clock.last = version;
+        version
     }
 
-    /// The index of `index`, loaded from the disk on first use.
-    async fn shard(&self, index: &Index) -> laravel::Result<Arc<Shard>> {
-        let shard = Arc::clone(
+    /// Move the clock past `version`, which another process may have made.
+    fn observe(&self, version: Ulid) {
+        let mut clock = lock(&self.versions);
+        if version > clock.seen {
+            clock.seen = version;
+        }
+    }
+
+    /// Move the clock past the version the index's `latest` file names.
+    fn observe_latest(&self, latest: &[u8]) {
+        if let Some(version) = std::str::from_utf8(latest)
+            .ok()
+            .and_then(|latest| Ulid::from_string(latest.trim()).ok())
+        {
+            self.observe(version);
+        }
+    }
+
+    /// Whether the writes this process made while the index wasn't loaded are due for
+    /// compaction, as [`State::due`] decides for a loaded index.
+    fn writes_due(&self, shard: &Shard) -> bool {
+        shard.unloaded_writes.load(Ordering::Acquire) >= self.config.compact_after as u64
+            || shard.unloaded_bytes.load(Ordering::Acquire) >= COMPACT_BYTES as u64
+    }
+
+    /// Compact the index, loading it if this process hasn't, then forget the writes this process
+    /// made while it wasn't loaded. The index stays loaded while writes continue, so an import's
+    /// compactions don't each read it again, and a refresh drops it once they stop.
+    async fn compact_written(&self, name: &str, shard: &Shard) -> laravel::Result<()> {
+        let (writes, bytes) = (
+            shard.unloaded_writes.load(Ordering::Acquire),
+            shard.unloaded_bytes.load(Ordering::Acquire),
+        );
+        let compacted = self.compact(name, shard).await;
+        if compacted.is_ok() {
+            // ...keeping any made while it ran, once even when another task compacted them too.
+            for (counter, done) in [
+                (&shard.unloaded_writes, writes),
+                (&shard.unloaded_bytes, bytes),
+            ] {
+                let mut count = counter.load(Ordering::Acquire);
+                while let Err(actual) = counter.compare_exchange_weak(
+                    count,
+                    count.saturating_sub(done),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    count = actual;
+                }
+            }
+        }
+        compacted
+    }
+
+    /// Drop the index from memory in a process that never searched it, such as a queue worker
+    /// that stopped writing, unless writes wait for compaction.
+    async fn unload_unsearched(&self, shard: &Shard) {
+        if shard.searched.load(Ordering::Acquire) {
+            return;
+        }
+        // Not while another task compacts or loads it, taking the locks in their order...
+        let _compacting = shard.compacting.lock().await;
+        let _refreshing = shard.refreshing.lock().await;
+        let mut state = write(&shard.state);
+        if state.loaded && state.logs.is_empty() && !shard.searched.load(Ordering::Acquire) {
+            *state = State::new(&shard.schema);
+            drop(state);
+            release_memory();
+        }
+    }
+
+    /// The index of `index`, as this process holds it, loaded or not.
+    fn entry(&self, index: &Index) -> Arc<Shard> {
+        Arc::clone(
             lock(&self.indexes)
                 .entry(index.name.clone())
                 .or_insert_with(|| {
@@ -260,9 +391,18 @@ impl Lexicon {
                         searches: AtomicU64::new(0),
                         search_micros: AtomicU64::new(0),
                         writes: AtomicU64::new(0),
+                        searched: AtomicBool::new(false),
+                        unloaded_writes: AtomicU64::new(0),
+                        unloaded_bytes: AtomicU64::new(0),
+                        writes_at_refresh: AtomicU64::new(0),
                     })
                 }),
-        );
+        )
+    }
+
+    /// The index of `index`, loaded from the disk on first use.
+    async fn shard(&self, index: &Index) -> laravel::Result<Arc<Shard>> {
+        let shard = self.entry(index);
         if !read(&shard.state).loaded {
             self.load(&index.name, &shard, true).await?;
         }
@@ -270,31 +410,41 @@ impl Lexicon {
         Ok(shard)
     }
 
-    /// Store `change` to the index, then apply it in memory, and compact in the background
-    /// once that makes compaction due.
+    /// Store `change` to the index, then apply it in memory if this process loaded the index, and
+    /// compact in the background once that makes compaction due. A process that hasn't loaded
+    /// the index, such as a queue worker, only stores the change, and loads the index to compact
+    /// once its own writes make compaction due.
     async fn write(self: &Arc<Self>, index: &Index, change: Change) -> laravel::Result<()> {
-        let shard = self.shard(index).await?;
+        let shard = self.entry(index);
+        let disk = self.disk()?;
+        let dir = self.dir(&index.name);
         let version = self.version();
         let file = format!("{version}.json");
         let bytes = serde_json::to_vec(&change)?;
         let size = bytes.len();
-        let disk = self.disk()?;
-        let dir = self.dir(&index.name);
         disk.put(&format!("{dir}/log/{file}"), bytes).await?;
-        self.touch(&disk, &dir).await?;
+        self.touch(&disk, &dir, version).await?;
 
         shard.writes.fetch_add(1, Ordering::Relaxed);
         let due = {
             let mut state = write(&shard.state);
-            state.collection.apply(version, &change);
-            state.logs.insert(file, (version, size));
-            state.due(self.config.compact_after)
+            if state.loaded {
+                state.collection.apply(version, &change);
+                state.logs.insert(file, (version, size));
+                state.due(self.config.compact_after)
+            } else {
+                shard.unloaded_writes.fetch_add(1, Ordering::AcqRel);
+                shard
+                    .unloaded_bytes
+                    .fetch_add(size as u64, Ordering::AcqRel);
+                self.writes_due(&shard)
+            }
         };
         if due && !shard.scheduled.swap(true, Ordering::AcqRel) {
             let lexicon = Arc::clone(self);
             let name = index.name.clone();
             laravel::task::background(async move {
-                let compacted = lexicon.compact(&name, &shard).await;
+                let compacted = lexicon.compact_written(&name, &shard).await;
                 shard.scheduled.store(false, Ordering::Release);
                 compacted
             })?;
@@ -318,6 +468,7 @@ impl Lexicon {
             .await?
             .map(|bytes| bytes.to_vec())
             .unwrap_or_default();
+        self.observe_latest(&latest);
         {
             let state = read(&shard.state);
             let unchanged = state
@@ -424,6 +575,7 @@ impl Lexicon {
                 continue;
             };
             let change: Change = serde_json::from_slice(&bytes)?;
+            self.observe(version);
             read_logs.push((file, version, bytes.len(), change));
         }
 
@@ -652,7 +804,7 @@ impl Lexicon {
                     serde_json::to_vec(&manifest)?,
                 )
                 .await?;
-                self.touch(&disk, &dir).await?;
+                self.touch(&disk, &dir, self.version()).await?;
 
                 // The base manifest's segments, or a merge of them, hold the logs it covered...
                 for log in previous {
@@ -767,6 +919,8 @@ impl Engine for LexiconEngine {
 
     async fn search(&self, index: &Index, search: &Search) -> laravel::Result<Hits> {
         let plan = collection::plan(index, search)?;
+        let shard = self.0.entry(index);
+        shard.searched.store(true, Ordering::Release);
         let shard = self.0.shard(index).await?;
         let started = Instant::now();
 
@@ -799,7 +953,7 @@ impl Engine for LexiconEngine {
 
     async fn sync_index(&self, index: &Index) -> laravel::Result<()> {
         // An index needs no settings: it reads the model's marks...
-        self.0.shard(index).await?;
+        self.0.entry(index);
 
         Ok(())
     }

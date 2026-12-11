@@ -119,9 +119,9 @@ Application::configure()
 
 **Store the index on object storage.** A container's disk is wiped on every deploy, so outside the `local` and `testing` environments, Lexicon refuses to boot on a local disk. On Laravel Cloud, attach a bucket as your default disk and Lexicon uses it automatically. Elsewhere, set `FILESYSTEM_DISK` or `LEXICON_DISK`, such as `LEXICON_DISK=s3`. On a single long-lived server, you may set `LEXICON_ALLOW_LOCAL_DISK=true` instead.
 
-**Set `SEARCH_QUEUE=true`**, so a sync retries if a deploy stops the process mid-write.
+**Set `SEARCH_QUEUE=true`**, so a sync retries if a deploy stops the process mid-write. A queue worker that only syncs never holds the index in memory: it stores each write, and loads the index only to compact its writes, dropping it again afterwards.
 
-**Refreshes stay cheap on object storage.** Every `LEXICON_REFRESH_EVERY`, each process reads one small `latest` file per loaded index, and lists the index's files only when a write or compaction changed it, or once a minute. An idle index costs about one GET a second per process.
+**Refreshes stay cheap on object storage.** Every `LEXICON_REFRESH_EVERY`, each process reads one small `latest` file per index it searches or writes, and lists the files of an index it searches only when a write or compaction changed it, or once a minute. An idle index costs about one GET a second per process.
 
 **Use a shared cache store**, such as `database` or `redis`, so only one process compacts an index at a time.
 
@@ -138,7 +138,8 @@ Application::configure()
 
 ## Limits
 
-- **Each process holds its indexes in memory**, which suits up to a few hundred thousand rows. A 100,000-post index takes about 50 MiB, or about 250 MiB with 1,536-dimension embeddings. Importing them peaks at about 470 MiB for 100,000 rows, which fits a 512 MiB instance.
+- **Each process that searches holds its indexes in memory**, so every replica of an autoscaled app holds its own copy, which suits up to a few hundred thousand rows. A 100,000-post index takes about 50 MiB, or about 250 MiB with 1,536-dimension embeddings. Importing them peaks at about 470 MiB for 100,000 rows, which fits a 512 MiB instance.
+- **Replicas see each other's writes within `LEXICON_REFRESH_EVERY`**, so a search on another server may miss a write for up to a second.
 - **Long-running console commands** only see other processes' writes if they run ticks, with `#[command(.., long_running, with_ticks)]`.
 
 ## License
