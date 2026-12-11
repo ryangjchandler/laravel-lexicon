@@ -1,11 +1,14 @@
 //! The agent: a process beside an application that speaks the server's API, forwards every request
-//! to the server over pooled connections, and answers repeated searches from a cache.
+//! to the server over pooled connections, answers repeated searches from a cache, and searches
+//! copies of the app's hot indexes itself (see [`copies`]).
 //!
 //! A cached result is exact, never stale: the agent follows each app's `GET /changes` stream from
 //! the server, drops an index's results when the server says it changed, and caches nothing for
 //! an app while its stream is down. A result is stored only if no change arrived while its
 //! request was in flight, and is kept at most [`KEEP_FOR`], so a key the server revoked stops
 //! working within that long.
+
+mod copies;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,6 +23,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::api::{SearchRequest, query, respond};
 
 /// How long a cached result is kept, at most: as long as the server trusts a key it checked.
 const KEEP_FOR: Duration = Duration::from_secs(60);
@@ -42,6 +47,8 @@ pub struct AgentConfig {
     pub upstream: String,
     /// How many bytes of search results the agent caches.
     pub cache_bytes: usize,
+    /// How many bytes of index files the agent copies to search itself, or 0 for none.
+    pub index_bytes: usize,
 }
 
 /// What the agent knows of one key's app.
@@ -125,6 +132,7 @@ struct Inner {
     streams: reqwest::Client,
     follows: Mutex<HashMap<[u8; 32], Follow>>,
     cache: Mutex<Cache>,
+    locals: Mutex<HashMap<[u8; 32], copies::Local>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -159,6 +167,7 @@ pub fn router(config: AgentConfig) -> Router {
         streams,
         follows: Mutex::new(HashMap::new()),
         cache: Mutex::new(Cache::default()),
+        locals: Mutex::new(HashMap::new()),
     });
 
     Router::new()
@@ -223,13 +232,36 @@ async fn forward(State(inner): State<Arc<Inner>>, request: Request) -> Response 
             let mut cache = lock(&inner.cache);
             match cache.entries.get(cache_key) {
                 Some(entry) if entry.stamp == current && entry.at.elapsed() < KEEP_FOR => {
-                    return cached(entry.body.clone());
+                    return answered(entry.body.clone(), "hit");
                 }
                 Some(_) => cache.remove(cache_key),
                 None => {}
             }
             stamp = Some(current);
         }
+    }
+
+    // ...a search of an index the agent holds as new as the server comes from its copy...
+    if let (Some(cache_key), Some(current)) = (&search, stamp)
+        && let Some((lexicon, index)) = copies::local(
+            &inner,
+            key,
+            authorization.as_ref(),
+            &cache_key.index,
+            current,
+        )
+        && let Ok(request) = serde_json::from_slice::<SearchRequest>(&body)
+        && let Ok(query) = query(&index, &request)
+        && let Ok(results) = lexicon.search(&index, &query).await
+    {
+        let answer = Bytes::from(respond(results).to_string());
+        let entry = Entry {
+            stamp: current,
+            at: Instant::now(),
+            body: answer.clone(),
+        };
+        lock(&inner.cache).insert(cache_key.clone(), entry, inner.config.cache_bytes);
+        return answered(answer, "local");
     }
 
     // ...and everything else goes to the server.
@@ -260,6 +292,7 @@ async fn forward(State(inner): State<Arc<Inner>>, request: Request) -> Response 
     };
 
     if status.is_success() {
+        copies::checked(&inner, key);
         match (search, stamp) {
             // A search's result is stored only if nothing changed while it ran...
             (Some(cache_key), Some(stamp)) => {
@@ -294,7 +327,7 @@ async fn forward(State(inner): State<Arc<Inner>>, request: Request) -> Response 
     (status, headers, Body::from(answer)).into_response()
 }
 
-fn cached(body: Bytes) -> Response {
+fn answered(body: Bytes, from: &'static str) -> Response {
     (
         [
             (
@@ -303,7 +336,7 @@ fn cached(body: Bytes) -> Response {
             ),
             (
                 header::HeaderName::from_static("x-lexicon-cache"),
-                HeaderValue::from_static("hit"),
+                HeaderValue::from_static(from),
             ),
         ],
         Body::from(body),
@@ -348,6 +381,7 @@ fn follow(inner: &Arc<Inner>, key: [u8; 32], authorization: Option<HeaderValue>)
                 }
             }
             changed(&inner, key, None);
+            copies::drop_all(&inner, key);
             // ...unless the server refused the key, which the next request follows again.
             if refused {
                 lock(&inner.follows).remove(&key);
@@ -397,9 +431,14 @@ async fn stream(inner: &Inner, key: [u8; 32], authorization: Option<&HeaderValue
                     follow.live = true;
                 }
             } else if line.get("reset").is_some() {
+                // ...and after missed changes, a copy's settings may be out of date too.
                 changed(inner, key, None);
+                copies::drop_all(inner, key);
             } else if let Some(index) = line.get("index").and_then(Value::as_str) {
                 changed(inner, key, Some(index));
+                if line.get("settings").is_some() {
+                    copies::drop_copy(inner, key, index);
+                }
             }
         }
     }

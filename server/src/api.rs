@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Extension;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query as Params, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -67,6 +67,8 @@ pub(crate) fn router(
             )
             .route("/indexes/{name}/search", post(only_on_server))
             .route("/changes", get(only_on_server))
+            .route("/storage/get", get(only_on_server))
+            .route("/storage/list", get(only_on_server))
     } else {
         Router::new()
             .route("/indexes", get(indexes))
@@ -76,6 +78,8 @@ pub(crate) fn router(
             )
             .route("/indexes/{name}/search", post(search))
             .route("/changes", get(changes))
+            .route("/storage/get", get(storage_get))
+            .route("/storage/list", get(storage_list))
     };
     let api = api
         .route("/indexes/{name}/documents", post(upsert).delete(flush))
@@ -171,7 +175,7 @@ impl Settings {
         Ok(())
     }
 
-    fn index(&self, name: &str) -> Index {
+    pub(crate) fn index(&self, name: &str) -> Index {
         Index {
             name: name.to_owned(),
             model: name.to_owned().into(),
@@ -331,7 +335,8 @@ async fn changes(Extension(state): Shared) -> Response {
                     () = stopping.cancelled() => return None,
                     _ = heartbeat.tick() => json!({}),
                     change = receiver.recv() => match change {
-                        Ok(index) => json!({ "index": index }),
+                        Ok(change) if change.settings => json!({ "index": change.index, "settings": true }),
+                        Ok(change) => json!({ "index": change.index }),
                         Err(RecvError::Lagged(_)) => json!({ "reset": true }),
                         Err(RecvError::Closed) => return None,
                     },
@@ -347,6 +352,73 @@ async fn changes(Extension(state): Shared) -> Response {
         axum::body::Body::from_stream(lines),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct StoragePath {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct StorageList {
+    dir: String,
+    #[serde(default)]
+    directories: bool,
+}
+
+impl Scope {
+    /// Where `path`, relative to the app's directory, is in the storage, refusing a path that
+    /// would leave it, so a key reads only its own app's indexes.
+    fn storage_path(&self, path: &str) -> ApiResult<String> {
+        let path = path.trim_matches('/');
+        if path.is_empty() {
+            return Ok(self.app.path.clone());
+        }
+        let mut parts = path.split('/');
+        let index = parts.next().unwrap_or_default();
+        check_name(index)?;
+        if parts.any(|part| part.is_empty() || part == "." || part == "..") {
+            return Err(invalid(format!("`{path}` isn't a path inside the app")));
+        }
+        Ok(format!("{}/{path}", self.app.path))
+    }
+}
+
+/// `GET /storage/get?path=posts/latest`: a file of the app's indexes, for an agent that keeps a
+/// copy of an index, so agents read the storage without holding its credentials.
+async fn storage_get(
+    Extension(state): Shared,
+    Params(params): Params<StoragePath>,
+) -> ApiResult<Response> {
+    let path = state.storage_path(&params.path)?;
+    match state.storage.get(&path).await? {
+        Some(bytes) => Ok(bytes.into_response()),
+        None => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("`{}` doesn't exist", params.path),
+        )),
+    }
+}
+
+/// `GET /storage/list?dir=posts/log`: the paths of the files, or with `directories=true` the
+/// directories, directly in a directory of the app's indexes, relative to the app's directory.
+async fn storage_list(
+    Extension(state): Shared,
+    Params(params): Params<StorageList>,
+) -> ApiResult<Json<Value>> {
+    let dir = state.storage_path(&params.dir)?;
+    let listed = if params.directories {
+        state.storage.directories(&dir).await?
+    } else {
+        state.storage.files(&dir).await?
+    };
+    let prefix = format!("{}/", state.app.path);
+    let paths: Vec<&str> = listed
+        .iter()
+        .filter_map(|path| path.strip_prefix(&prefix))
+        .collect();
+
+    Ok(Json(json!({ "paths": paths })))
 }
 
 /// A writer's answer to what only the server does.
@@ -404,7 +476,7 @@ async fn put_settings(
     // ...and the engine loads the index again for its new fields, building its segments again
     // when they hold other ones.
     state.app.lexicon.unload(&name);
-    state.app.publish(&name);
+    state.app.publish_settings(&name);
 
     let status = if current.is_some() {
         StatusCode::OK
@@ -422,7 +494,7 @@ async fn delete_index(
     check_name(&name)?;
     let deleted = state.app.lexicon.delete_index(&name).await?;
     lock(&state.app.indexes).remove(&name);
-    state.app.publish(&name);
+    state.app.publish_settings(&name);
     if !deleted {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -572,7 +644,7 @@ enum Op {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SearchRequest {
+pub(crate) struct SearchRequest {
     /// What the user typed, with any quoted phrases and filters such as `tag:database`.
     #[serde(default)]
     q: String,
@@ -620,6 +692,15 @@ async fn search(
 ) -> ApiResult<Json<Value>> {
     let loaded = state.load(&name).await?;
     let index = &loaded.index;
+    let query = query(index, &body)?;
+    let results = state.app.lexicon.search(index, &query).await?;
+
+    Ok(Json(respond(results)))
+}
+
+/// The engine's query for a search request, after checking it against the index's settings. The
+/// agent builds its local searches with it too, so both answer alike.
+pub(crate) fn query<'a>(index: &Index, body: &'a SearchRequest) -> ApiResult<Query<'a>> {
     let field = |name: &str| index.fields.iter().find(|field| field.name == name);
 
     if !matches!(body.ranking, RankingKind::Semantic) && !index.fields.iter().any(|f| f.text) {
@@ -707,19 +788,21 @@ async fn search(
             semantic_weight: body.semantic_weight,
         },
     };
-    let query = Query {
+    Ok(Query {
         terms: &body.q,
         ranking,
         filters,
         sort,
         offset: body.offset,
         limit: body.limit,
-    };
-    let results = state.app.lexicon.search(index, &query).await?;
+    })
+}
 
-    Ok(Json(json!({
+/// A search's response body.
+pub(crate) fn respond(results: lexicon_engine::Results) -> Value {
+    json!({
         "keys": results.keys,
         "total": results.total,
         "hits": results.raw.get("hits").cloned().unwrap_or_default(),
-    })))
+    })
 }

@@ -16,7 +16,7 @@ futures-util = "0.3.34"
 getrandom = "0.4.4"
 lexicon-engine = { version = "0.5.0", path = "../engine" }
 object_store = { version = "0.14.2", features = ["aws"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"

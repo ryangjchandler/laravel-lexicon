@@ -1047,6 +1047,17 @@ impl Lexicon {
         self.entry(index);
     }
 
+    /// Load the index from the storage, if this process hasn't, and keep it loaded, as a search
+    /// does, without searching it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the index can't be loaded.
+    pub async fn preload(&self, index: &Index) -> Result<()> {
+        self.entry(index).searched.store(true, Ordering::Release);
+        self.shard(index).await.map(|_| ())
+    }
+
     /// How many times the index's documents changed in this process's memory, or `None` when
     /// this process doesn't hold the index. A search's results can differ only after it changes.
     #[must_use]

@@ -43,8 +43,8 @@ pub(crate) struct App {
     pub path: String,
     /// Each index's settings, read from the storage on first use.
     pub indexes: Mutex<HashMap<String, Arc<crate::api::Loaded>>>,
-    /// The name of each index whose search results may have changed, for agents' caches.
-    pub changes: broadcast::Sender<String>,
+    /// Each index whose search results may have changed, for agents' caches.
+    pub changes: broadcast::Sender<Change>,
     /// Each index's change count as of the last change sent.
     sent: Mutex<HashMap<String, u64>>,
 }
@@ -52,10 +52,23 @@ pub(crate) struct App {
 impl App {
     /// Tell agents that the index's search results may have changed.
     pub(crate) fn publish(&self, index: &str) {
+        self.send(index, false);
+    }
+
+    /// Tell agents that the index's settings changed, or it was deleted, so a copy of it they
+    /// hold no longer matches it.
+    pub(crate) fn publish_settings(&self, index: &str) {
+        self.send(index, true);
+    }
+
+    fn send(&self, index: &str, settings: bool) {
         if let Some(count) = self.lexicon.changes(index) {
             lock(&self.sent).insert(index.to_owned(), count);
         }
-        let _ = self.changes.send(index.to_owned());
+        let _ = self.changes.send(Change {
+            index: index.to_owned(),
+            settings,
+        });
     }
 
     /// Tell agents about each index whose documents changed without a request here, such as by
@@ -69,6 +82,14 @@ impl App {
             }
         }
     }
+}
+
+/// A change to one of an app's indexes, as agents hear of it.
+#[derive(Debug, Clone)]
+pub(crate) struct Change {
+    pub index: String,
+    /// Whether the index's settings changed or it was deleted, beside its documents.
+    pub settings: bool,
 }
 
 /// Why a request's key doesn't open an app.

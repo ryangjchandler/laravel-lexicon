@@ -30,7 +30,7 @@ A writer applies index settings it has already read until it restarts, so change
 
 ### Agents
 
-A process started with `LEXICON_MODE=agent` runs beside an application and speaks the same API. The application points at the agent instead of the server, and the agent forwards every request to the server over pooled connections, answering repeated searches from a cache.
+A process started with `LEXICON_MODE=agent` runs beside an application and speaks the same API. The application points at the agent instead of the server, and the agent forwards every request to the server over pooled connections. It answers repeated searches from a cache, and searches its own copies of the app's most-searched indexes.
 
 ```shell
 LEXICON_MODE=agent LEXICON_UPSTREAM=http://search.internal:7700 lexicon-server
@@ -40,11 +40,14 @@ LEXICON_MODE=agent LEXICON_UPSTREAM=http://search.internal:7700 lexicon-server
 | --- | --- | --- |
 | `LEXICON_UPSTREAM` | required | The server's `http://` URL on the private network |
 | `LEXICON_AGENT_CACHE_MB` | `32` | How much memory the cache of search results may use; the oldest results go first |
+| `LEXICON_AGENT_INDEX_MB` | `128` | How much of the indexes' size on storage the agent may copy to search itself, or `0` for no copies |
 | `LEXICON_LISTEN` | `127.0.0.1:$PORT`, or port 7700 | The address to listen on, only on this machine by default |
 
-A cached result is never stale. The agent follows each app's `GET /changes` stream from the server, drops an index's results when the server reports a change to it, including writes a writer stored that the server read on a refresh, and caches nothing for an app while its stream is down. Results are cached per key, so one app never reads another's, and for at most a minute, so a revoked key stops working within a minute. An application's own writes through the agent drop that index's results at once, so it reads what it wrote. Responses say whether the cache answered in an `x-lexicon-cache: hit` or `miss` header.
+A cached result is never stale. The agent follows each app's `GET /changes` stream from the server, drops an index's results when the server reports a change to it, including writes a writer stored that the server read on a refresh, and caches nothing for an app while its stream is down. Results are cached per key, so one app never reads another's, and for at most a minute, so a revoked key stops working within a minute. An application's own writes through the agent drop that index's results at once, so it reads what it wrote. Responses say who answered in an `x-lexicon-cache` header: `hit` for the cache, `local` for a copy, and `miss` for the server.
 
-On the 100,000-document benchmark below, a repeated search through the agent took about 0.1 ms, against 3.6–6 ms from the server. A search the cache can't answer costs one extra local hop.
+After three searches of an index, the agent copies it, if its files fit `LEXICON_AGENT_INDEX_MB`, making room by dropping copies unsearched for five minutes. It reads the files through the server's `/storage` endpoints with the app's key, so it needs no storage credentials. A copy follows the same rules as the cache: it answers only while it has read every change the server announced, and only while the server accepted the key in the last minute. After a change, searches go to the server while the copy reads the new writes in the background, usually within milliseconds. A settings change drops the copy, and so does a break in the change stream, because the agent can't tell which changes it missed.
+
+On the 100,000-document benchmark below, a repeated search through the agent took about 0.1 ms, against 3.6–6 ms from the server. A copy answers new searches in the engine's time, 2–6 ms on that benchmark, without the round trip to the server. A search that neither can answer costs one extra local hop.
 
 ### With Docker
 
@@ -91,7 +94,9 @@ This creates the app if it's missing and prints a new key. The app's other keys 
 
 Every body is JSON. Errors return `{"error": "..."}` with a 4xx or 5xx status.
 
-**`GET /changes`** streams the app's index changes as lines of JSON, for agents: `{"hello": true}` once live, `{"index": "posts"}` when an index's results may have changed, `{"reset": true}` when changes were missed, and `{}` every 15 seconds.
+**`GET /changes`** streams the app's index changes as lines of JSON, for agents: `{"hello": true}` once live, `{"index": "posts"}` when an index's results may have changed, `{"reset": true}` when changes were missed, and `{}` every 15 seconds. A change to an index's settings, or its deletion, adds `"settings": true`.
+
+**`GET /storage/get?path=posts/latest`** and **`GET /storage/list?dir=posts/log`** read the app's index files, for agents that copy indexes. Paths are relative to the app's directory and can't leave it. `list` returns `{"paths": [...]}`, of directories instead of files with `&directories=true`. A writer answers both with 421.
 
 **`GET /health`** needs no key. It returns `{"status": "ok", "memory": {"resident_bytes": ..., "limit_bytes": ...}}`: the process's resident memory and its container's memory limit, or `null` where the system doesn't report one. Whatever runs the server can use it to show memory use and move to a larger size before the server runs out.
 

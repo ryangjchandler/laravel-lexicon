@@ -115,6 +115,7 @@ async fn agent() -> Result<(), Box<dyn std::error::Error>> {
         return Err("LEXICON_UPSTREAM must be an http:// URL on the private network".into());
     }
     let cache_bytes = parse("LEXICON_AGENT_CACHE_MB", 32_usize)? << 20;
+    let index_bytes = parse("LEXICON_AGENT_INDEX_MB", 128_usize)? << 20;
     // An agent serves the application beside it, so it listens only on this machine...
     let listen = env("LEXICON_LISTEN").unwrap_or_else(|| {
         format!(
@@ -125,9 +126,10 @@ async fn agent() -> Result<(), Box<dyn std::error::Error>> {
     let router = lexicon_server::agent::router(lexicon_server::agent::AgentConfig {
         upstream: upstream.clone(),
         cache_bytes,
+        index_bytes,
     });
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!(%listen, %upstream, cache_mb = cache_bytes >> 20, mode = "agent", "Lexicon is listening");
+    tracing::info!(%listen, %upstream, cache_mb = cache_bytes >> 20, index_mb = index_bytes >> 20, mode = "agent", "Lexicon is listening");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await?;
