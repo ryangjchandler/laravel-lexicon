@@ -305,6 +305,7 @@ async fn indexes(Extension(state): Shared) -> ApiResult<Json<Value>> {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
         "memory": {
             "resident_bytes": lexicon_engine::resident_bytes(),
             "limit_bytes": lexicon_engine::limit_bytes(),

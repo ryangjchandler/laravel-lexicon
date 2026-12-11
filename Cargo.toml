@@ -1,6 +1,6 @@
 [package]
 name = "laravel-lexicon"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.99"
 description = "An embedded search engine for Laravel Rust, backed by object storage."
@@ -30,7 +30,7 @@ members = ["engine", "server", "bench"]
 # `search` is the framework's search API that Lexicon is an engine for. The
 # application picks the database driver.
 laravel-rust = { version = "0.3", default-features = false, features = ["search"] }
-lexicon-engine = { version = "0.5.0", path = "engine" }
+lexicon-engine = { version = "0.6.0", path = "engine" }
 serde_json = "1"
 
 # Search needs a database driver, which the application chooses. docs.rs builds

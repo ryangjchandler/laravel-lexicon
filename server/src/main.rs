@@ -11,6 +11,10 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("lexicon-server {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -53,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", server.create_key(app).await?);
             return Ok(());
         }
-        _ => return Err("usage: lexicon-server [create-key <app>]".into()),
+        _ => return Err("usage: lexicon-server [create-key <app> | --version]".into()),
     }
     if env("LEXICON_KEY").is_none() {
         tracing::warn!(
@@ -85,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!(%listen, storage = %storage_url, mode = if writer { "writer" } else { "server" }, "Lexicon is listening");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), %listen, storage = %storage_url, mode = if writer { "writer" } else { "server" }, "Lexicon is listening");
     axum::serve(listener, server.router.clone())
         .with_graceful_shutdown({
             // ...ending agents' change streams first, which would otherwise hold it open...
@@ -129,7 +133,7 @@ async fn agent() -> Result<(), Box<dyn std::error::Error>> {
         index_bytes,
     });
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!(%listen, %upstream, cache_mb = cache_bytes >> 20, index_mb = index_bytes >> 20, mode = "agent", "Lexicon is listening");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), %listen, %upstream, cache_mb = cache_bytes >> 20, index_mb = index_bytes >> 20, mode = "agent", "Lexicon is listening");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await?;

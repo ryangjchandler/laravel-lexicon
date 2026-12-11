@@ -104,7 +104,7 @@ Every body is JSON. Errors return `{"error": "..."}` with a 4xx or 5xx status.
 
 **`GET /storage/get?path=posts/latest`** and **`GET /storage/list?dir=posts/log`** read the app's index files, for agents that copy indexes. Paths are relative to the app's directory and can't leave it. `list` returns `{"paths": [...]}`, of directories instead of files with `&directories=true`. A writer answers both with 421.
 
-**`GET /health`** needs no key. It returns `{"status": "ok", "memory": {"resident_bytes": ..., "limit_bytes": ...}}`: the process's resident memory and its container's memory limit, or `null` where the system doesn't report one. Whatever runs the server can use it to show memory use and move to a larger size before the server runs out.
+**`GET /health`** needs no key. It returns `{"status": "ok", "version": "0.6.0", "memory": {"resident_bytes": ..., "limit_bytes": ...}}`: the server's version, the process's resident memory and its container's memory limit, or `null` where the system doesn't report one. Whatever runs the server can use it to show memory use and move to a larger size before the server runs out.
 
 **`PUT /indexes/{name}`** creates an index or changes its settings. Sending the same settings again changes nothing, so a deploy can send them every time. If the fields change, the index's segments are rebuilt on its next load.
 

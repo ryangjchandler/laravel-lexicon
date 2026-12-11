@@ -61,9 +61,10 @@ jobs:
         if: ${{ !matrix.zig }}
         run: cargo build --release -p lexicon-server --target ${{ matrix.target }}
 
-      - name: Check that it starts
+      - name: Check that it starts, as the tag's version
         if: matrix.smoke
         run: |
+          test "$(target/${{ matrix.target }}/release/lexicon-server --version)" = "lexicon-server ${TAG#v}"
           LEXICON_STORAGE=memory:// LEXICON_LISTEN=127.0.0.1:7700 \
             target/${{ matrix.target }}/release/lexicon-server &
           for _ in $(seq 1 20); do

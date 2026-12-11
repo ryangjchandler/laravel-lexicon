@@ -1,6 +1,6 @@
 [package]
 name = "lexicon-engine"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.99"
 description = "The Lexicon search engine: full-text and semantic indexes kept in memory and stored on object storage."

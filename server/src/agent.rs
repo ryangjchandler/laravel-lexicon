@@ -173,7 +173,7 @@ pub fn router(config: AgentConfig) -> Router {
     Router::new()
         .route(
             "/health",
-            axum::routing::get(async || axum::Json(json!({ "status": "ok", "mode": "agent" }))),
+            axum::routing::get(async || axum::Json(json!({ "status": "ok", "mode": "agent", "version": env!("CARGO_PKG_VERSION") }))),
         )
         .fallback(forward)
         .with_state(inner)
