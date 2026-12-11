@@ -73,6 +73,116 @@ impl Hasher for FxHasher {
 
 type Words = HashMap<Box<str>, u32, BuildHasherDefault<FxHasher>>;
 
+/// An index's words, which prefix and typo searches walk in order.
+enum Vocabulary {
+    /// Words added one at a time, as a memtable's are: each word's ID, each word by ID, the IDs
+    /// in the words' order, and the IDs added since that order was last merged.
+    Open {
+        ids: Words,
+        names: Vec<Box<str>>,
+        sorted: Vec<u32>,
+        unsorted: Vec<u32>,
+    },
+    /// A segment's words, in order, each word's ID its place: every word in one buffer, where
+    /// each starts, then the end, and how many bytes each shares with the one before, up to 255.
+    /// A walk reads them in sequence, and skips every word that starts with some letters by
+    /// reading only `shared`.
+    Sealed {
+        text: String,
+        starts: Vec<u32>,
+        shared: Vec<u8>,
+    },
+}
+
+impl Vocabulary {
+    /// How many words the order holds.
+    fn len(&self) -> usize {
+        match self {
+            Self::Open { sorted, .. } => sorted.len(),
+            Self::Sealed { shared, .. } => shared.len(),
+        }
+    }
+
+    /// The ID and name of the word at `at` in the order.
+    fn at(&self, at: usize) -> (u32, &str) {
+        match self {
+            Self::Open { names, sorted, .. } => (sorted[at], &names[sorted[at] as usize]),
+            Self::Sealed { .. } => (at as u32, self.name(at as u32)),
+        }
+    }
+
+    fn name(&self, id: u32) -> &str {
+        match self {
+            Self::Open { names, .. } => &names[id as usize],
+            Self::Sealed { text, starts, .. } => {
+                &text[starts[id as usize] as usize..starts[id as usize + 1] as usize]
+            }
+        }
+    }
+
+    /// The ID of `word`, if the index holds it.
+    fn id(&self, word: &str) -> Option<u32> {
+        match self {
+            Self::Open { ids, .. } => ids.get(word).copied(),
+            Self::Sealed { .. } => {
+                let at = self.seek(word);
+                (at < self.len() && self.name(at as u32) == word).then_some(at as u32)
+            }
+        }
+    }
+
+    /// The place in the order of the first word at or after `word`.
+    fn seek(&self, word: &str) -> usize {
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.at(middle).1 < word {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
+    /// The place of the first word after `at` that doesn't start with `prefix`, which the word at
+    /// `at` starts with.
+    fn past(&self, at: usize, prefix: &str) -> usize {
+        match self {
+            Self::Open { names, sorted, .. } => {
+                at + sorted[at..].partition_point(|id| names[*id as usize].starts_with(prefix))
+            }
+            Self::Sealed { shared, .. } if prefix.len() < 255 => {
+                let mut end = at + 1;
+                while shared
+                    .get(end)
+                    .is_some_and(|bytes| usize::from(*bytes) >= prefix.len())
+                {
+                    end += 1;
+                }
+                end
+            }
+            Self::Sealed { .. } => {
+                let mut end = at + 1;
+                while end < self.len() && self.name(end as u32).starts_with(prefix) {
+                    end += 1;
+                }
+                end
+            }
+        }
+    }
+}
+
+/// How many leading bytes `left` and `right` share, up to 255.
+fn shared(left: &str, right: &str) -> u8 {
+    let bytes = left
+        .bytes()
+        .zip(right.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    u8::try_from(bytes).unwrap_or(u8::MAX)
+}
+
 /// One word's occurrences in one field of one document.
 #[derive(Clone, Copy)]
 struct Posting {
@@ -92,14 +202,7 @@ pub(crate) const TOKENIZER: u16 = 2;
 /// no rebuild.
 pub(crate) struct TextIndex {
     fields: Vec<String>,
-    /// Each word's ID.
-    ids: Words,
-    /// Each word by ID.
-    names: Vec<Box<str>>,
-    /// Word IDs in the words' order, for prefix searches, without `unsorted`.
-    sorted: Vec<u32>,
-    /// Word IDs added since `sorted` was last merged.
-    unsorted: Vec<u32>,
+    words: Vocabulary,
     /// Each word's postings, by ID, sorted by slot and field, until [`pack`](Self::pack).
     postings: Vec<Vec<Posting>>,
     /// Each word's postings once packed: where each word's start in `packed`, by ID, then the
@@ -136,10 +239,12 @@ impl TextIndex {
         let total_lengths = vec![0; fields.len()];
         Self {
             fields,
-            ids: Words::default(),
-            names: Vec::new(),
-            sorted: Vec::new(),
-            unsorted: Vec::new(),
+            words: Vocabulary::Open {
+                ids: Words::default(),
+                names: Vec::new(),
+                sorted: Vec::new(),
+                unsorted: Vec::new(),
+            },
             postings: Vec::new(),
             starts: Vec::new(),
             packed: Vec::new(),
@@ -168,16 +273,58 @@ impl TextIndex {
     /// Pack the postings of an index that never changes again, such as a segment's.
     pub(crate) fn pack(&mut self) {
         debug_assert!(!self.removable);
+        self.sort();
         let bits = field_bits(self.fields.len());
         let mut out = Writer::default();
         let mut positions_out = Writer::default();
         self.starts.reserve(self.postings.len() + 1);
         self.position_starts.reserve(self.postings.len() + 1);
-        let positions = std::mem::take(&mut self.positions);
-        for (postings, positions) in std::mem::take(&mut self.postings)
+
+        // Each word's ID becomes its place in the order, so the words go in one buffer...
+        let mut postings: Vec<Option<Vec<Posting>>> = std::mem::take(&mut self.postings)
             .into_iter()
-            .zip(positions)
-        {
+            .map(Some)
+            .collect();
+        let mut positions: Vec<Option<Vec<u32>>> = std::mem::take(&mut self.positions)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let frequencies = std::mem::take(&mut self.frequencies);
+        let order: Vec<u32> = (0..self.words.len())
+            .map(|at| self.words.at(at).0)
+            .filter(|id| frequencies[*id as usize] > 0)
+            .collect();
+        let mut text = String::new();
+        let mut starts = Vec::with_capacity(order.len() + 1);
+        let mut shared_bytes = Vec::with_capacity(order.len());
+        let mut previous = "";
+        for id in &order {
+            let name = self.words.name(*id);
+            shared_bytes.push(shared(previous, name));
+            starts.push(offset(text.len()));
+            text.push_str(name);
+            previous = name;
+        }
+        starts.push(offset(text.len()));
+        text.shrink_to_fit();
+        self.frequencies = order.iter().map(|id| frequencies[*id as usize]).collect();
+        let lists: Vec<(Vec<Posting>, Vec<u32>)> = order
+            .iter()
+            .map(|id| {
+                let id = *id as usize;
+                (
+                    postings[id].take().unwrap_or_default(),
+                    positions[id].take().unwrap_or_default(),
+                )
+            })
+            .collect();
+        self.words = Vocabulary::Sealed {
+            text,
+            starts,
+            shared: shared_bytes,
+        };
+
+        for (postings, positions) in lists {
             self.starts.push(offset(out.0.len()));
             self.position_starts.push(offset(positions_out.0.len()));
             let mut previous = 0;
@@ -249,10 +396,10 @@ impl TextIndex {
 
     /// The ID and name of `word`, if a document holds it.
     fn exact(&self, word: &str) -> Option<(u32, &str)> {
-        self.ids
-            .get_key_value(word)
-            .filter(|(_, id)| self.frequencies[**id as usize] > 0)
-            .map(|(name, id)| (*id, &**name))
+        self.words
+            .id(word)
+            .filter(|id| self.frequencies[*id as usize] > 0)
+            .map(|id| (id, self.words.name(id)))
     }
 
     /// The positions of each of `wanted`'s slots and fields among the postings of the word `id`,
@@ -323,19 +470,30 @@ impl TextIndex {
 
     /// Whether every word is in the prefix order, so searches can run without changing it.
     pub(crate) fn is_sorted(&self) -> bool {
-        self.unsorted.is_empty()
+        match &self.words {
+            Vocabulary::Open { unsorted, .. } => unsorted.is_empty(),
+            Vocabulary::Sealed { .. } => true,
+        }
     }
 
     /// Merge the words added since the last search into the prefix order.
     pub(crate) fn sort(&mut self) {
-        if self.unsorted.is_empty() {
+        let Vocabulary::Open {
+            names,
+            sorted,
+            unsorted,
+            ..
+        } = &mut self.words
+        else {
+            return;
+        };
+        if unsorted.is_empty() {
             return;
         }
-        let names = &self.names;
-        let mut added = std::mem::take(&mut self.unsorted);
+        let mut added = std::mem::take(unsorted);
         added.sort_unstable_by(|left, right| names[*left as usize].cmp(&names[*right as usize]));
-        let mut merged = Vec::with_capacity(self.sorted.len() + added.len());
-        let (mut old, mut new) = (self.sorted.iter().peekable(), added.iter().peekable());
+        let mut merged = Vec::with_capacity(sorted.len() + added.len());
+        let (mut old, mut new) = (sorted.iter().peekable(), added.iter().peekable());
         while let (Some(left), Some(right)) = (old.peek(), new.peek()) {
             if names[**left as usize] <= names[**right as usize] {
                 merged.push(*old.next().expect("peeked"));
@@ -345,22 +503,30 @@ impl TextIndex {
         }
         merged.extend(old);
         merged.extend(new);
-        self.sorted = merged;
+        *sorted = merged;
     }
 
     fn id(&mut self, word: &str) -> u32 {
-        if let Some(id) = self.ids.get(word) {
+        let Vocabulary::Open {
+            ids,
+            names,
+            unsorted,
+            ..
+        } = &mut self.words
+        else {
+            unreachable!("a packed index takes no more documents");
+        };
+        if let Some(id) = ids.get(word) {
             return *id;
         }
-        let id =
-            u32::try_from(self.names.len()).expect("an index holds fewer than 4 billion words");
+        let id = u32::try_from(names.len()).expect("an index holds fewer than 4 billion words");
         let name: Box<str> = word.into();
-        self.ids.insert(name.clone(), id);
-        self.names.push(name);
+        ids.insert(name.clone(), id);
+        names.push(name);
+        unsorted.push(id);
         self.postings.push(Vec::new());
         self.positions.push(Vec::new());
         self.frequencies.push(0);
-        self.unsorted.push(id);
         id
     }
 
@@ -481,12 +647,8 @@ impl TextIndex {
         &'a self,
         prefix: &'p str,
     ) -> impl Iterator<Item = (u32, &'a str)> + use<'a, 'p> {
-        let start = self
-            .sorted
-            .partition_point(|id| *self.names[*id as usize] < *prefix);
-        self.sorted[start..]
-            .iter()
-            .map(|id| (*id, &*self.names[*id as usize]))
+        (self.words.seek(prefix)..self.words.len())
+            .map(|at| self.words.at(at))
             .take_while(move |(_, name)| name.starts_with(prefix))
             .filter(|(id, _)| self.frequencies[*id as usize] > 0)
     }
@@ -521,9 +683,7 @@ impl TextIndex {
         };
         let mut buffer = [0; 4];
         let first = &*first.encode_utf8(&mut buffer);
-        let mut at = self
-            .sorted
-            .partition_point(|id| *self.names[*id as usize] < *first);
+        let mut at = self.words.seek(first);
 
         // `rows[depth * width + j]` is the distance from the word's first `depth` letters to the
         // query's first `j`...
@@ -532,8 +692,8 @@ impl TextIndex {
         let mut previous: Vec<char> = Vec::new();
         let mut letters: Vec<char> = Vec::new();
         let mut found = Vec::new();
-        while let Some(id) = self.sorted.get(at) {
-            let name = &*self.names[*id as usize];
+        while at < self.words.len() {
+            let (_, name) = self.words.at(at);
             if !name.starts_with(first) {
                 break;
             }
@@ -596,16 +756,14 @@ impl TextIndex {
                         .iter()
                         .map(|letter| letter.len_utf8())
                         .sum();
-                    let start = &name[..bytes];
-                    at + self.sorted[at..]
-                        .partition_point(|id| self.names[*id as usize].starts_with(start))
+                    self.words.past(at, &name[..bytes])
                 }
                 None => at + 1,
             };
             if typos <= allowed && (prefix || pruned.is_none()) {
-                for id in &self.sorted[at..end] {
-                    if self.frequencies[*id as usize] > 0 {
-                        found.push((*id, &*self.names[*id as usize], typos));
+                for (id, name) in (at..end).map(|at| self.words.at(at)) {
+                    if self.frequencies[id as usize] > 0 {
+                        found.push((id, name, typos));
                     }
                 }
             }
@@ -666,16 +824,14 @@ impl TextIndex {
     /// Write the index, which must be sorted and packed, as a segment stores it.
     pub(crate) fn encode(&self, out: &mut Writer) {
         debug_assert!(self.is_sorted() && !self.starts.is_empty());
-        let held: Vec<u32> = self
-            .sorted
-            .iter()
-            .copied()
+        let held: Vec<u32> = (0..self.words.len())
+            .map(|at| self.words.at(at).0)
             .filter(|id| self.frequencies[*id as usize] > 0)
             .collect();
         out.varint(u64::from(self.documents));
         out.varint(held.len() as u64);
         for id in held {
-            out.bytes(self.names[id as usize].as_bytes());
+            out.bytes(self.words.name(id).as_bytes());
             let id = id as usize;
             out.bytes(&self.packed[self.starts[id] as usize..self.starts[id + 1] as usize]);
         }
@@ -687,12 +843,11 @@ impl TextIndex {
 
     /// Write each word's positions, in the order [`encode`](Self::encode) writes the words.
     pub(crate) fn encode_positions(&self, out: &mut Writer) {
-        for id in self
-            .sorted
-            .iter()
-            .filter(|id| self.frequencies[**id as usize] > 0)
+        for id in (0..self.words.len())
+            .map(|at| self.words.at(at).0)
+            .filter(|id| self.frequencies[*id as usize] > 0)
         {
-            let id = *id as usize;
+            let id = id as usize;
             out.bytes(
                 &self.packed_positions
                     [self.position_starts[id] as usize..self.position_starts[id + 1] as usize],
@@ -711,8 +866,9 @@ impl TextIndex {
         let mut index = Self::sealed(fields);
         index.documents = input.u32()?;
         let words = input.count()?;
-        index.names.reserve(words);
-        index.ids.reserve(words);
+        let mut text = String::new();
+        let mut starts = Vec::with_capacity(words + 1);
+        let mut shared_bytes = Vec::with_capacity(words);
         index.frequencies.reserve(words);
         index.starts.reserve(words + 1);
         let mut packed = Writer::default();
@@ -725,6 +881,9 @@ impl TextIndex {
             if previous_name.is_some_and(|previous| previous >= name) {
                 return Err(corrupt());
             }
+            shared_bytes.push(shared(previous_name.unwrap_or_default(), name));
+            starts.push(offset(text.len()));
+            text.push_str(name);
             previous_name = Some(name);
 
             // Check the postings once, so searches can read them without checks...
@@ -769,13 +928,15 @@ impl TextIndex {
             index.starts.push(offset(packed.0.len()));
             packed.0.extend_from_slice(bytes);
 
-            let id = u32::try_from(id).map_err(|_| corrupt())?;
-            let name: Box<str> = name.into();
-            index.ids.insert(name.clone(), id);
-            index.names.push(name);
+            u32::try_from(id).map_err(|_| corrupt())?;
             index.frequencies.push(frequency);
-            index.sorted.push(id);
         }
+        starts.push(offset(text.len()));
+        index.words = Vocabulary::Sealed {
+            text,
+            starts,
+            shared: shared_bytes,
+        };
         index.starts.push(offset(packed.0.len()));
         index.packed = packed.0;
         if positions.is_some() {
@@ -948,7 +1109,7 @@ pub(crate) fn within(
             let mut found: Option<Vec<u32>> = None;
             for (position, word) in query.iter().enumerate() {
                 let ids: Vec<u32> = if exact {
-                    index.ids.get(word.as_ref()).copied().into_iter().collect()
+                    index.words.id(word).into_iter().collect()
                 } else {
                     let prefix = prefix && position == query.len() - 1;
                     index

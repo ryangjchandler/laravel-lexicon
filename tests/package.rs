@@ -226,28 +226,49 @@ async fn searches_match_every_word_and_treat_the_last_as_a_prefix() -> laravel::
 #[laravel::test]
 async fn searches_tolerate_typos_by_word_length() -> laravel::Result<()> {
     let storage = Storage::new();
-    let app = configure(&storage).create();
-    app.scope(async || {
-        let carbonara = post("Carbonara", "Guanciale.", "pasta", 1).await?;
-        let ramen = post("Weeknight ramen", "Broth.", "soup", 1).await?;
-        let house = post("House salad", "Leaves.", "salad", 1).await?;
-        let horse = post("Horse gram", "Lentils.", "beans", 1).await?;
+    let app = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "1")
+        .create();
+    let [carbonara, ramen, house, horse, clock] = app
+        .scope(async || {
+            Ok::<_, laravel::Error>([
+                post("Carbonara", "Guanciale.", "pasta", 1).await?.id,
+                post("Weeknight ramen", "Broth.", "soup", 1).await?.id,
+                post("House salad", "Leaves.", "salad", 1).await?.id,
+                post("Horse gram", "Lentils.", "beans", 1).await?.id,
+                post("Kitchen clock", "Clinical.", "tools", 1).await?.id,
+            ])
+        })
+        .await?;
 
-        // Two typos in a word of nine letters or more, one in five to eight, none below...
-        assert_eq!(Post::search("crabonera").keys().await?, [carbonara.id]);
-        assert!(Post::search("crabonerra").keys().await?.is_empty());
-        assert_eq!(Post::search("raemn").keys().await?, [ramen.id]);
-        assert!(Post::search("rmen").keys().await?.is_empty());
-        // ...but never in the first letter...
-        assert!(Post::search("famen").keys().await?.is_empty());
-        // ...and the last word, a prefix, may hold them too...
-        assert_eq!(Post::search("weekngh").keys().await?, [ramen.id]);
-        // ...while a word spelled as searched ranks first.
-        assert_eq!(Post::search("house").keys().await?, [house.id, horse.id]);
-        assert_eq!(Post::search("horse").keys().await?, [horse.id, house.id]);
-        Ok::<_, laravel::Error>(())
-    })
-    .await
+    // The same searches, on new writes and once compaction stores them as a segment...
+    for compacted in [false, true] {
+        if compacted {
+            app.tick("lexicon-refresh").await?;
+            assert!(!storage.files("lexicon/posts/segments").is_empty());
+        }
+        app.scope(async || {
+            // Two typos in a word of nine letters or more, one in five to eight, none below...
+            assert_eq!(Post::search("crabonera").keys().await?, [carbonara]);
+            assert!(Post::search("crabonerra").keys().await?.is_empty());
+            assert_eq!(Post::search("raemn").keys().await?, [ramen]);
+            assert!(Post::search("rmen").keys().await?.is_empty());
+            // ...but never in the first letter...
+            assert!(Post::search("famen").keys().await?.is_empty());
+            // ...and the last word, a prefix, may hold them too...
+            assert_eq!(Post::search("weekngh").keys().await?, [ramen]);
+            // ...while a word spelled as searched ranks first.
+            assert_eq!(Post::search("house").keys().await?, [house, horse]);
+            assert_eq!(Post::search("horse").keys().await?, [horse, house]);
+            // A word too far from the search, "clinical", skips only the words that share its
+            // start, not "clock"...
+            assert_eq!(Post::search("celock").keys().await?, [clock]);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
 }
 
 #[laravel::test]
