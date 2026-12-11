@@ -8,6 +8,8 @@
 //! - `segments/{id}.idx` and `segments/{id}.docs`: a segment's built word index and columns, and
 //!   its documents. Segment files never change.
 //! - `log/{version}.json`: one file per write, named by its version, a ULID.
+//! - `latest`: a new ULID after every write and compaction, so a refresh reads one small file
+//!   and lists the directories above only when it changed.
 //!
 //! A process loads an index from the disk on its first search or write, answers every search from
 //! memory, and applies its own writes to memory as it stores them. It reads other processes'
@@ -77,6 +79,11 @@ const ROW_BYTES: usize = 400;
 /// rolling deploy can't compact the index into segments without its embeddings.
 const MANIFEST_FORMAT: u16 = 2;
 
+/// How long a refresh trusts an index's `latest` file before it lists the index's directories
+/// anyway, so it also finds writes from processes that don't change `latest`, such as one still
+/// running Lexicon 0.4 in a rolling deploy.
+const LIST_ANYWAY_AFTER: Duration = Duration::from_secs(60);
+
 /// The segments that hold an index, as of one compaction.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Manifest {
@@ -136,6 +143,9 @@ struct State {
     /// holds their changes.
     logs: BTreeMap<String, (Ulid, usize)>,
     loaded: bool,
+    /// The `latest` file as of the last time this process listed the index's directories, and
+    /// when that was.
+    listed: Option<(Vec<u8>, Instant)>,
 }
 
 impl State {
@@ -157,6 +167,7 @@ impl State {
             built: HashMap::new(),
             logs: BTreeMap::new(),
             loaded: false,
+            listed: None,
         }
     }
 }
@@ -187,7 +198,7 @@ impl Lexicon {
             .collect();
         let mut failure = None;
         for (name, shard) in shards {
-            let refreshed = match self.load(&name, &shard).await {
+            let refreshed = match self.load(&name, &shard, false).await {
                 Ok(true) => self.compact(&name, &shard).await,
                 Ok(false) => Ok(()),
                 Err(error) => Err(error),
@@ -214,6 +225,16 @@ impl Lexicon {
         } else {
             format!("{root}/{name}")
         }
+    }
+
+    /// Tell other processes' refreshes that the index changed, after a write or compaction stored
+    /// its files.
+    async fn touch(&self, disk: &Disk, dir: &str) -> laravel::Result<()> {
+        disk.put(
+            &format!("{dir}/latest"),
+            self.version().to_string().into_bytes(),
+        )
+        .await
     }
 
     /// A new version, later than every version this process made before.
@@ -243,7 +264,7 @@ impl Lexicon {
                 }),
         );
         if !read(&shard.state).loaded {
-            self.load(&index.name, &shard).await?;
+            self.load(&index.name, &shard, true).await?;
         }
 
         Ok(shard)
@@ -257,9 +278,10 @@ impl Lexicon {
         let file = format!("{version}.json");
         let bytes = serde_json::to_vec(&change)?;
         let size = bytes.len();
-        self.disk()?
-            .put(&format!("{}/log/{file}", self.dir(&index.name)), bytes)
-            .await?;
+        let disk = self.disk()?;
+        let dir = self.dir(&index.name);
+        disk.put(&format!("{dir}/log/{file}"), bytes).await?;
+        self.touch(&disk, &dir).await?;
 
         shard.writes.fetch_add(1, Ordering::Relaxed);
         let due = {
@@ -282,11 +304,31 @@ impl Lexicon {
     }
 
     /// Read the newest manifest, its segments, and the log files the shard doesn't hold yet,
-    /// returning whether the log files no manifest covers are due for compaction.
-    async fn load(&self, name: &str, shard: &Shard) -> laravel::Result<bool> {
+    /// returning whether the log files no manifest covers are due for compaction. Unless `force`
+    /// is set, it skips all of that while the index's `latest` file is as it was when this
+    /// process last read it, for up to [`LIST_ANYWAY_AFTER`].
+    async fn load(&self, name: &str, shard: &Shard, force: bool) -> laravel::Result<bool> {
         let _refreshing = shard.refreshing.lock().await;
         let disk = self.disk()?;
         let dir = self.dir(name);
+
+        // A writer changes `latest` after storing its file, so a `latest` read before listing
+        // that hasn't changed since means nothing new was stored since that listing...
+        let latest = get(&disk, &format!("{dir}/latest"))
+            .await?
+            .map(|bytes| bytes.to_vec())
+            .unwrap_or_default();
+        {
+            let state = read(&shard.state);
+            let unchanged = state
+                .listed
+                .as_ref()
+                .is_some_and(|(seen, at)| *seen == latest && at.elapsed() < LIST_ANYWAY_AFTER);
+            if !force && state.loaded && unchanged {
+                return Ok(state.due(self.config.compact_after));
+            }
+        }
+        let seen = Some((latest, Instant::now()));
 
         let newest = newest_manifest(&disk, &dir).await?;
         let listed: Vec<String> = disk
@@ -302,6 +344,7 @@ impl Lexicon {
                 *state = State::new(&shard.schema);
             }
             state.loaded = true;
+            state.listed = seen;
             return Ok(false);
         }
 
@@ -412,6 +455,7 @@ impl Lexicon {
             state.logs.insert(file, (version, size));
         }
         state.loaded = true;
+        state.listed = seen;
 
         Ok(state.due(self.config.compact_after))
     }
@@ -426,7 +470,7 @@ impl Lexicon {
         laravel::cache::lock(&format!("lexicon:compact:{dir}"), 5.minutes())?
             .get(async || {
                 // Read what another process compacted or wrote before taking the lock...
-                if !self.load(name, shard).await? {
+                if !self.load(name, shard, true).await? {
                     return Ok(());
                 }
                 let disk = self.disk()?;
@@ -608,6 +652,7 @@ impl Lexicon {
                     serde_json::to_vec(&manifest)?,
                 )
                 .await?;
+                self.touch(&disk, &dir).await?;
 
                 // The base manifest's segments, or a merge of them, hold the logs it covered...
                 for log in previous {
@@ -639,7 +684,7 @@ impl Lexicon {
                     }
                 }
 
-                self.load(name, shard).await?;
+                self.load(name, shard, true).await?;
                 Ok(())
             })
             .await?;

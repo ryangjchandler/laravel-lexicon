@@ -121,6 +121,8 @@ Application::configure()
 
 **Set `SEARCH_QUEUE=true`**, so a sync retries if a deploy stops the process mid-write.
 
+**Refreshes stay cheap on object storage.** Every `LEXICON_REFRESH_EVERY`, each process reads one small `latest` file per loaded index, and lists the index's files only when a write or compaction changed it, or once a minute. An idle index costs about one GET a second per process.
+
 **Use a shared cache store**, such as `database` or `redis`, so only one process compacts an index at a time.
 
 ## Configuration
