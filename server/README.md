@@ -21,6 +21,35 @@ LEXICON_STORAGE=s3://my-bucket/search LEXICON_API_KEY=secret cargo run --release
 
 On SIGTERM, the server finishes the requests in flight, the current refresh, and any running compactions before it exits.
 
+### With Docker
+
+Build the image from the repository root:
+
+```shell
+docker build -f server/Dockerfile -t lexicon-server .
+docker run -p 7700:7700 -e LEXICON_STORAGE=s3://my-bucket/search -e LEXICON_API_KEY=secret lexicon-server
+```
+
+The image runs as a non-root user and listens on `$PORT`, 7700 by default. Without `LEXICON_STORAGE`, it keeps indexes in `/data/indexes`, which is lost when the container is replaced unless `/data` is a volume.
+
+## Latency
+
+`tests/latency.rs` runs the adapter benchmark's 100,000 documents and searches twice: through the engine in-process, as the embedded Laravel adapter does, and over HTTP with a keep-alive client. Run it with `cargo test --release -p lexicon-server --test latency -- --ignored --nocapture`. Set `LEXICON_BENCH_URL` and `LEXICON_BENCH_KEY` to measure a running server, such as the container.
+
+Measured in an 8-vCPU orb, median of 200 runs, with searches returning 15 keys unless noted:
+
+| Search | In-process | HTTP, loopback | HTTP, Docker container |
+| --- | --- | --- | --- |
+| One word, 1,000 keys | 4.15 ms | 5.31 ms | 5.39 ms |
+| One word | 3.22 ms | 3.58 ms | 3.64 ms |
+| Two words | 5.24 ms | 5.58 ms | 5.71 ms |
+| Prefix `carb` | 4.83 ms | 5.21 ms | 5.34 ms |
+| Word + filter | 3.40 ms | 3.73 ms | 4.02 ms |
+| Word + sort | 3.96 ms | 4.23 ms | 4.54 ms |
+| Blank + filter + sort | 1.61 ms | 1.83 ms | 1.98 ms |
+
+HTTP adds 0.2–0.5 ms per search, from the request and its JSON. A response of 1,000 keys with their scores adds about 1.2 ms. A network between regions or availability zones adds its own round trip on top. Importing the documents in batches of 500 took 13–15 ms per batch, and the container used 124 MiB for the 100,000 documents.
+
 ## API
 
 Every body is JSON. Errors return `{"error": "..."}` with a 4xx or 5xx status.
