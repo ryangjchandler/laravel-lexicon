@@ -19,10 +19,10 @@ include = [
 ]
 
 # `engine/` is the search engine, `lexicon-engine`, which knows nothing of Laravel; this crate
-# is its Laravel Rust adapter. The benchmark suite in `bench/` is a separate crate, so its
+# is its Laravel Rust adapter. `server/` runs the engine as an HTTP server. The benchmark suite in `bench/` is a separate crate, so its
 # dependencies never reach the published package or the applications that install it.
 [workspace]
-members = ["engine", "bench"]
+members = ["engine", "server", "bench"]
 
 [dependencies]
 # Keep default features off so installing this package doesn't force Inertia or

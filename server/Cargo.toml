@@ -1,0 +1,29 @@
+[package]
+name = "lexicon-server"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The Lexicon search engine as an HTTP server, storing its indexes on object storage."
+authors = ["Ryan Chandler <ryan@ryangjchandler.co.uk>"]
+license = "MIT"
+repository = "https://github.com/ryangjchandler/laravel-lexicon"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+bytes = "1.12.2"
+futures-util = "0.3.34"
+lexicon-engine = { version = "0.5.0", path = "../engine" }
+object_store = { version = "0.14.2", features = ["aws"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+object_store = "0.14.2"
+tokio = { version = "1.54.1", features = ["macros"] }
+tower = { version = "0.5.3", features = ["util"] }

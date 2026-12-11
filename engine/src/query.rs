@@ -53,7 +53,7 @@ pub struct Query<'a> {
     /// The fields to order by, before the ranking's score.
     pub sort: Vec<Sort<'a>>,
     pub offset: u64,
-    /// At most how many documents to return, or 20.
+    /// At most how many documents to return, or 1,000.
     pub limit: Option<u64>,
 }
 

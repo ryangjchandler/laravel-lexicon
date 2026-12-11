@@ -4,7 +4,7 @@ A Laravel Rust package: a library crate that an application installs with `cargo
 
 ## Layout
 
-The repository is a Cargo workspace. `engine/` is `lexicon-engine`, the search engine itself: its in-memory indexes, segment format, and refresh and compaction, behind its own `Storage` and `Host` traits and query types, with no dependency on `laravel-rust`, so adapters for other frameworks can reuse it. Put search behavior there, with its tests in `engine/tests/`. The root crate is `laravel-lexicon`, the Laravel Rust adapter: it maps `laravel::search` onto the engine and holds everything that needs the framework. `bench/` is the unpublished benchmark suite.
+The repository is a Cargo workspace. `engine/` is `lexicon-engine`, the search engine itself: its in-memory indexes, segment format, and refresh and compaction, behind its own `Storage` and `Host` traits and query types, with no dependency on `laravel-rust`, so adapters for other frameworks can reuse it. Put search behavior there, with its tests in `engine/tests/`. The root crate is `laravel-lexicon`, the Laravel Rust adapter: it maps `laravel::search` onto the engine and holds everything that needs the framework. `server/` is `lexicon-server`, an unpublished HTTP server around the engine that stores indexes on object storage, for applications in other languages; its API tests are in `server/tests/`. `bench/` is the unpublished benchmark suite.
 
 `src/` follows the layout of a Laravel Rust application, so put each kind of code where an application would:
 

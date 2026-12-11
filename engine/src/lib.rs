@@ -13,6 +13,9 @@
 //! - `latest`: a new ULID after every write and compaction, so a refresh reads one small file
 //!   and lists the directories above only when it changed.
 //!
+//! The engine leaves any other file in an index's directory alone, so a program may keep its
+//! own there, such as the index's settings.
+//!
 //! A process loads an index from the storage on its first search or write, answers every search from
 //! memory, and applies its own writes to memory as it stores them. It reads other processes'
 //! writes, such as a queue worker's, on every [`refresh`](Lexicon::refresh). Once enough log files collect,
@@ -1028,6 +1031,12 @@ impl Lexicon {
     /// settings, because it reads its fields from `index`.
     pub fn register(&self, index: &Index) {
         self.entry(index);
+    }
+
+    /// Drop the index from memory, so the next search or write loads it again for the fields it
+    /// names, such as after the index's fields change. Its storage is left as it is.
+    pub fn unload(&self, name: &str) {
+        lock(&self.indexes).remove(name);
     }
 
     /// Delete the index from memory and the storage, returning whether the storage held it.

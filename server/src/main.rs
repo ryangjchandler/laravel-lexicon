@@ -1,0 +1,106 @@
+//! Runs the Lexicon server, configured by environment variables. See the README.
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lexicon_server::{Config, ObjectStorage, Server};
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let defaults = Config::default();
+    let storage_url = env("LEXICON_STORAGE").unwrap_or_else(|| "file://./storage".to_owned());
+    let config = Config {
+        path: env("LEXICON_PATH").unwrap_or(defaults.path),
+        compact_after: parse("LEXICON_COMPACT_AFTER", defaults.compact_after)?,
+        api_key: env("LEXICON_API_KEY"),
+    };
+    let refresh_every = Duration::from_millis(parse("LEXICON_REFRESH_EVERY_MS", 1000)?);
+    let listen = env("LEXICON_LISTEN").unwrap_or_else(|| {
+        format!(
+            "0.0.0.0:{}",
+            env("PORT").unwrap_or_else(|| "7700".to_owned())
+        )
+    });
+    if config.api_key.is_none() {
+        tracing::warn!(
+            "LEXICON_API_KEY isn't set, so anyone who can reach this server can read and change its indexes"
+        );
+    }
+
+    let server = Server::new(config, ObjectStorage::from_url(&storage_url)?);
+
+    // Read writes stored straight to the storage, such as while this server was stopped, and
+    // compact the indexes whose logs are due...
+    let stopping = CancellationToken::new();
+    let lexicon = Arc::clone(&server.lexicon);
+    let refreshing = stopping.clone();
+    server.tasks.spawn(async move {
+        let mut ticks = tokio::time::interval(refresh_every);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = refreshing.cancelled() => break,
+                _ = ticks.tick() => {
+                    if let Err(error) = lexicon.refresh().await {
+                        tracing::warn!(%error, "a refresh failed; the next one tries again");
+                    }
+                }
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    tracing::info!(%listen, storage = %storage_url, "Lexicon is listening");
+    axum::serve(listener, server.router)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+
+    // ...and on the way out, let the refresh and compactions in progress finish. Every write a
+    // client saw succeed is already in the storage.
+    stopping.cancel();
+    server.tasks.close();
+    server.tasks.wait().await;
+
+    Ok(())
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn parse<T: FromStr>(name: &str, default: T) -> Result<T, String> {
+    env(name).map_or(Ok(default), |value| {
+        value
+            .trim()
+            .parse()
+            .map_err(|_| format!("`{name}={value}` isn't a valid number"))
+    })
+}
+
+async fn shutdown() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminate => {}
+    }
+    tracing::info!("stopping: finishing requests, the refresh, and compactions in progress");
+}
