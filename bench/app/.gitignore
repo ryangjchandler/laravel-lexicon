@@ -1,0 +1,5 @@
+/target
+/storage/app/*
+!/storage/app/.gitkeep
+.env
+/bin
