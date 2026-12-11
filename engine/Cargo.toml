@@ -1,0 +1,24 @@
+[package]
+name = "lexicon-engine"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The Lexicon search engine: full-text and semantic indexes kept in memory and stored on object storage."
+authors = ["Ryan Chandler <ryan@ryangjchandler.co.uk>"]
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ryangjchandler/laravel-lexicon"
+keywords = ["search", "full-text", "bm25", "vector", "object-storage"]
+categories = ["text-processing", "database-implementations"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE.md"]
+
+[dependencies]
+bytes = "1"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+ulid = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

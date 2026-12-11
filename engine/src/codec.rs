@@ -68,7 +68,7 @@ impl<'a> Reader<'a> {
         self.position >= self.bytes.len()
     }
 
-    pub(crate) fn take(&mut self, length: usize) -> laravel::Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, length: usize) -> crate::Result<&'a [u8]> {
         let end = self
             .position
             .checked_add(length)
@@ -79,11 +79,11 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
-    pub(crate) fn byte(&mut self) -> laravel::Result<u8> {
+    pub(crate) fn byte(&mut self) -> crate::Result<u8> {
         Ok(self.take(1)?[0])
     }
 
-    pub(crate) fn varint(&mut self) -> laravel::Result<u64> {
+    pub(crate) fn varint(&mut self) -> crate::Result<u64> {
         let mut value = 0_u64;
         for shift in (0..64).step_by(7) {
             let byte = self.byte()?;
@@ -95,13 +95,13 @@ impl<'a> Reader<'a> {
         Err(corrupt())
     }
 
-    pub(crate) fn u32(&mut self) -> laravel::Result<u32> {
+    pub(crate) fn u32(&mut self) -> crate::Result<u32> {
         u32::try_from(self.varint()?).map_err(|_| corrupt())
     }
 
     /// A count of items that each take at least one byte, so a corrupt count can't allocate
     /// more than the buffer holds.
-    pub(crate) fn count(&mut self) -> laravel::Result<usize> {
+    pub(crate) fn count(&mut self) -> crate::Result<usize> {
         let count = usize::try_from(self.varint()?).map_err(|_| corrupt())?;
         if count > self.bytes.len() - self.position {
             return Err(corrupt());
@@ -109,16 +109,16 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
-    pub(crate) fn bytes(&mut self) -> laravel::Result<&'a [u8]> {
+    pub(crate) fn bytes(&mut self) -> crate::Result<&'a [u8]> {
         let length = usize::try_from(self.varint()?).map_err(|_| corrupt())?;
         self.take(length)
     }
 
-    pub(crate) fn str(&mut self) -> laravel::Result<&'a str> {
+    pub(crate) fn str(&mut self) -> crate::Result<&'a str> {
         std::str::from_utf8(self.bytes()?).map_err(|_| corrupt())
     }
 
-    pub(crate) fn json(&mut self) -> laravel::Result<Json> {
+    pub(crate) fn json(&mut self) -> crate::Result<Json> {
         Ok(match self.byte()? {
             0 => Json::Null,
             1 => Json::Bool(false),
@@ -189,8 +189,8 @@ pub(crate) fn unbase64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub(crate) fn corrupt() -> laravel::Error {
-    laravel::Error::msg("a Lexicon segment file is truncated or corrupt")
+pub(crate) fn corrupt() -> crate::Error {
+    crate::Error::msg("a Lexicon segment file is truncated or corrupt")
 }
 
 /// The CRC-32 (IEEE) checksum of `bytes`.

@@ -18,10 +18,11 @@ include = [
     "LICENSE.md",
 ]
 
-# The benchmark suite in `bench/` is a separate crate, so its dependencies never reach the
-# published package or the applications that install it.
+# `engine/` is the search engine, `lexicon-engine`, which knows nothing of Laravel; this crate
+# is its Laravel Rust adapter. The benchmark suite in `bench/` is a separate crate, so its
+# dependencies never reach the published package or the applications that install it.
 [workspace]
-members = ["bench"]
+members = ["engine", "bench"]
 
 [dependencies]
 # Keep default features off so installing this package doesn't force Inertia or
@@ -29,11 +30,8 @@ members = ["bench"]
 # `search` is the framework's search API that Lexicon is an engine for. The
 # application picks the database driver.
 laravel-rust = { version = "0.3", default-features = false, features = ["search"] }
-lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
-serde = { version = "1", features = ["derive"] }
+lexicon-engine = { version = "0.5.0", path = "engine" }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
-ulid = { version = "1", features = ["serde"] }
 
 # Search needs a database driver, which the application chooses. docs.rs builds
 # with SQLite so the crate compiles on its own.
@@ -45,3 +43,4 @@ features = ["laravel-rust/database-sqlite"]
 [dev-dependencies]
 laravel-rust = { version = "0.3", default-features = false, features = ["search", "database-sqlite"] }
 tokio = { version = "1", features = ["macros"] }
+ulid = "1"

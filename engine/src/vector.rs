@@ -8,9 +8,8 @@
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value as Json;
 
-use super::codec::{Reader, Writer, base64, corrupt, unbase64};
+use crate::codec::{Reader, Writer, base64, corrupt, unbase64};
 
 /// An embedding: its 8-bit codes and their scale.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,16 +34,6 @@ impl Embedding {
                 .map(|value| (value / norm / scale).round() as i8)
                 .collect(),
         })
-    }
-
-    /// The embedding of a JSON array of numbers, as the framework puts in a document.
-    pub(crate) fn from_json(value: &Json) -> Option<Self> {
-        let values: Vec<f32> = value
-            .as_array()?
-            .iter()
-            .map(|value| value.as_f64().map(|value| value as f32))
-            .collect::<Option<_>>()?;
-        Self::of(&values)
     }
 
     pub(crate) fn dimensions(&self) -> usize {
@@ -227,7 +216,7 @@ impl Vectors {
         dimensions: Option<u32>,
         input: &mut Reader<'_>,
         slots: usize,
-    ) -> laravel::Result<Self> {
+    ) -> crate::Result<Self> {
         let mut vectors = Self::new(dimensions);
         if input.u32()? as usize != vectors.dimensions {
             return Err(corrupt());

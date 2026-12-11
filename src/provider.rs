@@ -5,8 +5,9 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 
-use crate::engine::Lexicon;
-use crate::engine::LexiconEngine;
+use lexicon_engine::{Lexicon, Options};
+
+use crate::engine::{DiskStorage, LaravelHost, LexiconEngine};
 use crate::{Dashboard, LexiconConfig, routes};
 
 /// Registers Lexicon with a Laravel application as the `lexicon` search engine, which
@@ -32,8 +33,14 @@ impl ServiceProvider for LexiconServiceProvider {
         let dashboard_path = config.dashboard_path.clone();
 
         app.singleton(async |app| {
+            let config = app.config().section::<LexiconConfig>();
             Ok(Lexicon::new(
-                app.config().section::<LexiconConfig>().clone(),
+                Options {
+                    path: config.path.clone(),
+                    compact_after: config.compact_after,
+                },
+                DiskStorage(config.disk.clone()),
+                LaravelHost,
             ))
         });
 
@@ -91,5 +98,5 @@ fn is_local(filesystems: &Filesystems, name: &str) -> bool {
 }
 
 async fn refresh(lexicon: Inject<Lexicon>) -> laravel::Result<()> {
-    lexicon.refresh().await
+    Ok(lexicon.refresh().await?)
 }

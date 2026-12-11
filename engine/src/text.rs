@@ -12,7 +12,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use serde_json::{Map, Value as Json};
 
-use super::codec::{Reader, Writer, corrupt};
+use crate::codec::{Reader, Writer, corrupt};
 
 /// BM25's term-frequency saturation.
 const K1: f32 = 1.2;
@@ -861,7 +861,7 @@ impl TextIndex {
         fields: Vec<String>,
         input: &mut Reader<'_>,
         mut positions: Option<Reader<'_>>,
-    ) -> laravel::Result<Self> {
+    ) -> crate::Result<Self> {
         let width = fields.len();
         let mut index = Self::sealed(fields);
         index.documents = input.u32()?;

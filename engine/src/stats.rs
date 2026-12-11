@@ -1,4 +1,4 @@
-//! A snapshot of each index for the dashboard: what this process holds in memory, what the disk
+//! A snapshot of each index for the dashboard: what this process holds in memory, what the storage
 //! holds, and how many searches and writes this process ran.
 
 use std::collections::{HashMap, HashSet};
@@ -6,17 +6,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use laravel::stream::TryStreamExt;
 use serde::Serialize;
 
-use super::{Lexicon, Shard, file_name, lock, read};
+use crate::{Lexicon, Result, Shard, file_name, lock, read};
 
-/// How long the dashboard reuses its listing of the index directories on the disk. An index this
-/// process loaded shows at once; one only on the disk shows within this long.
+/// How long the dashboard reuses its listing of the index directories on the storage. An index this
+/// process loaded shows at once; one only on the storage shows within this long.
 const LIST_EVERY: Duration = Duration::from_secs(60);
 
 /// What the dashboard remembers between requests: each segment's file size, which never changes
-/// because segment files never do, and the index directories on the disk.
+/// because segment files never do, and the index directories on the storage.
 #[derive(Default)]
 pub(super) struct Cache {
     sizes: Mutex<HashMap<String, u64>>,
@@ -35,7 +34,7 @@ impl Cache {
 pub struct IndexStats {
     /// The index's name, with the application's `SEARCH_PREFIX`.
     pub name: String,
-    /// Whether this process has loaded the index. An index only on the disk has no other
+    /// Whether this process has loaded the index. An index only on the storage has no other
     /// numbers until a search or write here loads it.
     pub loaded: bool,
     /// The current documents, in segments and in writes not yet compacted.
@@ -68,18 +67,17 @@ pub struct SegmentStats {
     pub documents: usize,
     /// Its slots, which include documents a later write replaced or deleted.
     pub slots: usize,
-    /// The size of its `.idx` and `.docs` files on the disk, in bytes.
+    /// The size of its `.idx` and `.docs` files on the storage, in bytes.
     pub bytes: u64,
 }
 
 impl Lexicon {
-    /// A snapshot of every index this process loaded or the disk holds, by name.
+    /// A snapshot of every index this process loaded or the storage holds, by name.
     ///
     /// # Errors
     ///
-    /// Fails when the disk can't be read.
-    pub async fn stats(&self) -> laravel::Result<Vec<IndexStats>> {
-        let disk = self.disk()?;
+    /// Fails when the storage can't be read.
+    pub async fn stats(&self) -> Result<Vec<IndexStats>> {
         let cached = lock(&self.dashboard.indexes)
             .as_ref()
             .filter(|(listed, _)| listed.elapsed() < LIST_EVERY)
@@ -88,14 +86,13 @@ impl Lexicon {
             Some(names) => names,
             None => {
                 let root = self.config.path.trim_matches('/');
-                let names: Vec<String> = if disk.directory_exists(root).await? {
-                    disk.directories(root)
-                        .map_ok(|path| file_name(&path))
-                        .try_collect()
-                        .await?
-                } else {
-                    Vec::new()
-                };
+                let names: Vec<String> = self
+                    .storage
+                    .directories(root)
+                    .await?
+                    .iter()
+                    .map(|path| file_name(path))
+                    .collect();
                 *lock(&self.dashboard.indexes) = Some((Instant::now(), names.clone()));
                 names
             }
@@ -161,8 +158,8 @@ impl Lexicon {
                     None => {
                         // A compaction elsewhere may have removed an old segment's files since,
                         // so only a size both files report is kept...
-                        let idx = disk.size(&format!("{path}.idx")).await;
-                        let docs = disk.size(&format!("{path}.docs")).await;
+                        let idx = self.storage.size(&format!("{path}.idx")).await;
+                        let docs = self.storage.size(&format!("{path}.docs")).await;
                         match (idx, docs) {
                             (Ok(idx), Ok(docs)) => {
                                 lock(&self.dashboard.sizes).insert(path.clone(), idx + docs);

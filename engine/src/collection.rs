@@ -10,16 +10,17 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
-use laravel::search::{Filter, Index, Operator, Ranking, Search, Sort};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use ulid::Ulid;
 
-use super::column::Value;
-use super::segment::{Schema, Segment};
-use super::terms;
-use super::text::{self, FxHasher, TextIndex};
-use super::vector::{Embedding, RESCORE};
+use crate::column::Value;
+use crate::query::{Filter, Index, Operator, Query, Ranking, Sort};
+use crate::segment::{Schema, Segment};
+use crate::terms;
+use crate::text::{self, FxHasher, TextIndex};
+use crate::vector::{Embedding, RESCORE};
+use crate::{Error, Result};
 
 /// How many results a search returns without `limit`, as the framework's engines do.
 const DEFAULT_LIMIT: u64 = 1000;
@@ -159,7 +160,7 @@ struct Hit<'a> {
     key: Value<'a>,
     score: f32,
     values: Vec<Value<'a>>,
-    sorts: &'a [Sort],
+    sorts: &'a [Sort<'a>],
 }
 
 impl Collection {
@@ -369,7 +370,7 @@ impl Collection {
 
     /// Whether a search can run under a shared lock: it has no terms, or the memtable's words
     /// are in order.
-    pub(crate) fn ready(&self, search: &Search) -> bool {
+    pub(crate) fn ready(&self, search: &Query<'_>) -> bool {
         search.terms.trim().is_empty() || self.text.is_sorted()
     }
 
@@ -384,7 +385,7 @@ impl Collection {
     pub(crate) fn search(
         &self,
         index: &Index,
-        search: &Search,
+        search: &Query<'_>,
         plan: &Plan,
     ) -> (Vec<Json>, u64, Json) {
         let locate = |name: &str| {
@@ -398,16 +399,16 @@ impl Collection {
                     .map_or(Field::Missing, Field::Column)
             }
         };
-        let filters: Vec<(&Filter, Field)> = search
+        let filters: Vec<(&Filter<'_>, Field)> = search
             .filters
             .iter()
-            .map(|filter| (filter, locate(&filter.field)))
+            .map(|filter| (filter, locate(filter.field)))
             .collect();
-        let sorts: Vec<Field> = search.sort.iter().map(|sort| locate(&sort.field)).collect();
+        let sorts: Vec<Field> = search.sort.iter().map(|sort| locate(sort.field)).collect();
 
         // The filters typed among the terms, such as `tags:database`, each as the slots whose
         // text field holds the words, or a column's value to compare...
-        let (words, typed) = terms::parse(&search.terms, |name| {
+        let (words, typed) = terms::parse(search.terms, |name| {
             self.schema.text.iter().any(|field| field == name)
                 || self.schema.columns.iter().any(|column| column == name)
         });
@@ -791,40 +792,31 @@ pub(crate) enum Plan {
 }
 
 /// How a search of `index` ranks, after checking that Lexicon can run it.
-pub(crate) fn plan(index: &Index, search: &Search) -> laravel::Result<Plan> {
-    let model = index.model;
-    if let Some(option) = search.options.keys().next() {
-        return Err(laravel::Error::msg(format!(
-            "Lexicon takes no engine options, so a search of `{model}` can't pass `{option}` to `options`; use \
-             `filter`, `order_by`, and `limit` instead"
-        )));
-    }
+pub(crate) fn plan(index: &Index, search: &Query<'_>) -> Result<Plan> {
+    let model = &index.model;
     let weights = || {
         let weights: Vec<f32> = index
             .fields
             .iter()
-            .filter(|field| field.text.is_some())
+            .filter(|field| field.text)
             .map(|field| field.weight.max(1) as f32)
             .collect();
         if weights.is_empty() {
-            return Err(laravel::Error::msg(format!(
-                "`{model}` has no field that a search matches as text; mark one with `#[search]`"
+            return Err(Error::msg(format!(
+                "`{model}` has no field that a search matches as text"
             )));
         }
         Ok(weights)
     };
-    let meaning = |vector: &Option<laravel::db::Vector>| {
+    let meaning = |vector: Option<&[f32]>| {
         let Some(vector) = vector else {
-            return Err(laravel::Error::msg(format!(
-                "a semantic or hybrid search of `{model}` on Lexicon needs embeddings; declare them with \
-                 `#[model(searchable(embedding(dimensions = 1536)))]` and register an embedder with \
-                 `app.search().embed_with(..)`"
+            return Err(Error::msg(format!(
+                "a semantic or hybrid search of `{model}` needs the embedding of its terms"
             )));
         };
         Embedding::of(vector).ok_or_else(|| {
-            laravel::Error::msg(format!(
-                "the embedder returned an embedding of zeros for a search of `{model}`, which has no meaning \
-                 to compare"
+            Error::msg(format!(
+                "the embedding of a search of `{model}` is all zeros, which has no meaning to compare"
             ))
         })
     };
@@ -835,7 +827,7 @@ pub(crate) fn plan(index: &Index, search: &Search) -> laravel::Result<Plan> {
             vector,
             min_similarity,
         } => Ok(Plan::Semantic {
-            query: meaning(vector)?,
+            query: meaning(*vector)?,
             min_similarity: min_similarity.map(|least| least as f32),
         }),
         Ranking::Hybrid {
@@ -845,14 +837,11 @@ pub(crate) fn plan(index: &Index, search: &Search) -> laravel::Result<Plan> {
             semantic_weight,
         } => Ok(Plan::Hybrid {
             weights: weights()?,
-            query: meaning(vector)?,
+            query: meaning(*vector)?,
             min_similarity: min_similarity.map(|least| least as f32),
             text_weight: *text_weight,
             semantic_weight: *semantic_weight,
         }),
-        _ => Err(laravel::Error::msg(format!(
-            "a search of `{model}` ranks in a way this version of Lexicon doesn't know; upgrade Lexicon"
-        ))),
     }
 }
 
@@ -877,16 +866,16 @@ fn equals_text(value: Value<'_>, text: &str) -> bool {
     }
 }
 
-fn passes(filter: &Filter, value: Value<'_>) -> bool {
-    let target = Value::of(&filter.value);
+fn passes(filter: &Filter<'_>, value: Value<'_>) -> bool {
+    let target = Value::of(filter.value);
     let equals = |other: &Json| value.cmp(Value::of(other)).is_eq();
     // A comparison with `null` matches nothing, as SQL's does, except `eq` and `ne`...
     let ordered = |test: fn(Ordering) -> bool| {
         !value.is_null() && !target.is_null() && test(value.cmp(target))
     };
     match filter.operator {
-        Operator::Eq => equals(&filter.value),
-        Operator::Ne => !equals(&filter.value),
+        Operator::Eq => equals(filter.value),
+        Operator::Ne => !equals(filter.value),
         Operator::Lt => ordered(Ordering::is_lt),
         Operator::Le => ordered(Ordering::is_le),
         Operator::Gt => ordered(Ordering::is_gt),
@@ -899,6 +888,5 @@ fn passes(filter: &Filter, value: Value<'_>) -> bool {
             .value
             .as_array()
             .is_none_or(|values| !values.iter().any(equals)),
-        _ => false,
     }
 }

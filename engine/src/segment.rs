@@ -15,18 +15,17 @@
 
 use std::sync::Arc;
 
-use laravel::search::Index;
-use laravel::storage::Bytes;
-use laravel::stream::Stream;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use ulid::Ulid;
 
-use super::codec::{Reader, Writer, corrupt, crc32, crc32_extend};
-use super::collection::Entry;
-use super::column::Column;
-use super::text::{TOKENIZER, TextIndex};
-use super::vector::Vectors;
+use crate::codec::{Reader, Writer, corrupt, crc32, crc32_extend};
+use crate::collection::Entry;
+use crate::column::Column;
+use crate::text::{TOKENIZER, TextIndex};
+use crate::vector::Vectors;
+use crate::{Chunks, Error, Index, Result};
 
 const MAGIC: &[u8; 8] = b"LEXICON\0";
 
@@ -60,14 +59,14 @@ impl Schema {
             text: index
                 .fields
                 .iter()
-                .filter(|field| field.text.is_some())
-                .map(|field| field.name.to_owned())
+                .filter(|field| field.text)
+                .map(|field| field.name.to_string())
                 .collect(),
             columns: index
                 .fields
                 .iter()
                 .filter(|field| field.filter || field.sort)
-                .map(|field| field.name.to_owned())
+                .map(|field| field.name.to_string())
                 .collect(),
             dimensions: index.dimensions,
         }
@@ -179,9 +178,7 @@ impl Segment {
     /// The `.idx` file, as a stream of chunks, so a merge never holds the whole file beside the
     /// segment it encodes: everything before the vectors comes first, then about a mebibyte of
     /// vectors at a time, then the checksum.
-    pub(crate) fn encode(
-        self: Arc<Self>,
-    ) -> laravel::Result<impl Stream<Item = laravel::Result<Bytes>> + Send + 'static> {
+    pub(crate) fn encode(self: Arc<Self>) -> Result<Chunks> {
         let mut out = Writer::default();
         out.0.extend_from_slice(MAGIC);
         out.0.extend_from_slice(&FORMAT.to_le_bytes());
@@ -259,24 +256,22 @@ impl Segment {
                 None
             }
         });
-        Ok(laravel::stream::iter(
-            std::iter::once(head).chain(chunks).map(Ok),
-        ))
+        Ok(Box::new(std::iter::once(head).chain(chunks)))
     }
 
     /// Read a `.idx` file.
-    pub(crate) fn decode(bytes: &[u8]) -> laravel::Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let (body, checksum) = bytes.split_last_chunk::<4>().ok_or_else(corrupt)?;
         if crc32(body) != u32::from_le_bytes(*checksum) {
             return Err(corrupt());
         }
         let mut input = Reader::new(body);
         if input.take(8)? != MAGIC {
-            return Err(laravel::Error::msg("the file isn't a Lexicon segment"));
+            return Err(Error::msg("the file isn't a Lexicon segment"));
         }
         let format = u16::from_le_bytes(input.take(2)?.try_into().map_err(|_| corrupt())?);
         if format > FORMAT {
-            return Err(laravel::Error::msg(format!(
+            return Err(Error::msg(format!(
                 "a Lexicon segment has format {format}, which a newer version of Lexicon wrote; this version \
                  reads format {FORMAT}, so deploy the newer version to every process"
             )));
@@ -373,7 +368,7 @@ pub(crate) struct DocsWriter {
 }
 
 impl DocsWriter {
-    pub(crate) fn push(&mut self, entry: &Entry) -> laravel::Result<()> {
+    pub(crate) fn push(&mut self, entry: &Entry) -> Result<()> {
         self.block.push(if self.count == 0 { b'[' } else { b',' });
         serde_json::to_writer(&mut self.block, entry)?;
         self.count += 1;
@@ -401,10 +396,7 @@ impl DocsWriter {
 }
 
 /// Call `each` with every entry of a `.docs` file, in slot order.
-pub(crate) fn read_docs(
-    bytes: &[u8],
-    mut each: impl FnMut(Entry) -> laravel::Result<()>,
-) -> laravel::Result<()> {
+pub(crate) fn read_docs(bytes: &[u8], mut each: impl FnMut(Entry) -> Result<()>) -> Result<()> {
     let mut input = Reader::new(bytes);
     while !input.is_empty() {
         let json = lz4_flex::decompress_size_prepended(input.bytes()?).map_err(|_| corrupt())?;

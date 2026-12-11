@@ -1,7 +1,9 @@
-//! The Lexicon search engine: each index's documents in memory, and on a storage disk as
-//! immutable segments, a manifest that lists them, and a log of the writes since.
+//! The Lexicon search engine: each index's documents in memory, and on a [`Storage`], such as an
+//! object storage bucket, as immutable segments, a manifest that lists them, and a log of the
+//! writes since. It has no server: the program that searches runs it, and every process that
+//! shares the storage shares the indexes.
 //!
-//! An index lives in `{LEXICON_PATH}/{index}` on `LEXICON_DISK`:
+//! An index lives in `{path}/{index}` on the storage:
 //!
 //! - `manifest/{version}.json`: the segments that hold the index and the log files they cover.
 //!   The newest manifest counts.
@@ -11,9 +13,9 @@
 //! - `latest`: a new ULID after every write and compaction, so a refresh reads one small file
 //!   and lists the directories above only when it changed.
 //!
-//! A process loads an index from the disk on its first search or write, answers every search from
+//! A process loads an index from the storage on its first search or write, answers every search from
 //! memory, and applies its own writes to memory as it stores them. It reads other processes'
-//! writes, such as a queue worker's, every `LEXICON_REFRESH_EVERY`. Once enough log files collect,
+//! writes, such as a queue worker's, on every [`refresh`](Lexicon::refresh). Once enough log files collect,
 //! or they reach [`COMPACT_BYTES`], compaction writes them as a new segment, and merges small
 //! segments once there are many. A refresh compacts, and so does a write that makes compaction
 //! due, in the background, so a long import compacts as it goes even in a console command,
@@ -22,6 +24,9 @@
 mod codec;
 mod collection;
 mod column;
+mod error;
+mod host;
+mod query;
 mod segment;
 mod stats;
 mod terms;
@@ -33,23 +38,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use laravel::search::{Document, EMBEDDING_COLUMN, Engine, Hits, Index, Search};
-use laravel::storage::{self, Disk, NotFound};
-use laravel::stream::TryStreamExt;
-use laravel::time::ToSpan;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use ulid::{Generator, Ulid};
 
 use self::codec::corrupt;
 use self::collection::{Change, Collection};
+pub use self::error::{Error, Result};
+pub use self::host::{BoxFuture, Chunks, Host, Storage};
+pub use self::query::{Document, Field, Filter, Index, Operator, Query, Ranking, Results, Sort};
 use self::segment::{Builder, DocsWriter, Schema, Segment};
 pub use self::stats::{IndexStats, SegmentStats};
 use self::vector::Embedding;
-use crate::LexiconConfig;
-
-/// The largest file Lexicon reads: segments hold whole indexes, so they may be large.
-const READ_LIMIT: u64 = 1 << 40;
 
 /// How long a merge keeps a deleted document's version, so a write older than the deletion that
 /// arrives late can't bring the document back.
@@ -79,6 +80,9 @@ const ROW_BYTES: usize = 400;
 /// rolling deploy can't compact the index into segments without its embeddings.
 const MANIFEST_FORMAT: u16 = 2;
 
+/// How long a compaction may hold its lock before another process may take it.
+const COMPACT_LOCK: Duration = Duration::from_secs(5 * 60);
+
 /// How long a refresh trusts an index's `latest` file before it lists the index's directories
 /// anyway, so it also finds writes from processes that don't change `latest`, such as one still
 /// running Lexicon 0.4 in a rolling deploy.
@@ -99,14 +103,35 @@ struct Manifest {
     covered: Vec<String>,
 }
 
-/// Every index this process has loaded, kept in memory and in sync with the storage disk.
+/// Where an engine keeps its indexes and when it compacts them.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The directory on the storage that holds the indexes, one directory each.
+    pub path: String,
+    /// How many log files an index collects before the engine compacts them into a segment.
+    pub compact_after: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            path: "lexicon".to_owned(),
+            compact_after: 100,
+        }
+    }
+}
+
+/// Every index this process has loaded, kept in memory and in sync with the storage.
 ///
-/// The application holds one, which `Inject<Lexicon>` resolves.
+/// A program holds one, and runs [`refresh`](Self::refresh) every second or so in each process
+/// that searches or writes, to read other processes' writes.
 pub struct Lexicon {
-    config: LexiconConfig,
+    config: Options,
+    storage: Box<dyn Storage>,
+    host: Box<dyn Host>,
     indexes: Mutex<HashMap<String, Arc<Shard>>>,
     versions: Mutex<Clock>,
-    /// What the dashboard remembers between requests, so it rarely reads the disk.
+    /// What the dashboard remembers between requests, so it rarely reads the storage.
     dashboard: stats::Cache,
 }
 
@@ -116,7 +141,7 @@ struct Clock {
     generator: Generator,
     /// The newest version this process made.
     last: Ulid,
-    /// The newest version this process read from the disk.
+    /// The newest version this process read from the storage.
     seen: Ulid,
 }
 
@@ -126,7 +151,7 @@ struct Shard {
     /// What the model's marks ask of the index, which a process's code fixes.
     schema: Schema,
     state: RwLock<State>,
-    /// Held while reading the disk, so one refresh of an index runs at a time.
+    /// Held while reading the storage, so one refresh of an index runs at a time.
     refreshing: tokio::sync::Mutex<()>,
     /// Held while compacting, so a refresh waits for a background compaction rather than
     /// running beside it.
@@ -193,11 +218,13 @@ impl State {
 }
 
 impl Lexicon {
-    /// An engine that stores its indexes as `config` says.
+    /// An engine that stores its indexes on `storage` as `config` says, and runs on `host`.
     #[must_use]
-    pub fn new(config: LexiconConfig) -> Self {
+    pub fn new(config: Options, storage: impl Storage, host: impl Host) -> Self {
         Self {
             config,
+            storage: Box::new(storage),
+            host: Box::new(host),
             indexes: Mutex::new(HashMap::new()),
             versions: Mutex::new(Clock {
                 generator: Generator::new(),
@@ -208,14 +235,13 @@ impl Lexicon {
         }
     }
 
-    /// Read every loaded index's new writes from the disk, and compact an index whose log has
-    /// `LEXICON_COMPACT_AFTER` uncompacted files or more. Each server and queue worker runs it
-    /// every `LEXICON_REFRESH_EVERY`.
+    /// Read every loaded index's new writes from the storage, and compact an index whose log has
+    /// [`compact_after`](Options::compact_after) uncompacted files or more.
     ///
     /// # Errors
     ///
-    /// Fails when the disk can't be read or written, after refreshing the other indexes.
-    pub async fn refresh(&self) -> laravel::Result<()> {
+    /// Fails when the storage can't be read or written, after refreshing the other indexes.
+    pub async fn refresh(&self) -> Result<()> {
         let shards: Vec<(String, Arc<Shard>)> = lock(&self.indexes)
             .iter()
             .map(|(name, shard)| (name.clone(), Arc::clone(shard)))
@@ -224,17 +250,12 @@ impl Lexicon {
         for (name, shard) in shards {
             let writes = shard.writes.load(Ordering::Acquire);
             let idle = shard.writes_at_refresh.swap(writes, Ordering::AcqRel) == writes;
-            // An index this process only writes stays on the disk, until its writes are due,
+            // An index this process only writes stays on the storage, until its writes are due,
             // though its newest version still moves this process's clock...
             if !read(&shard.state).loaded {
-                match self.disk() {
-                    Ok(disk) => match get(&disk, &format!("{}/latest", self.dir(&name))).await {
-                        Ok(Some(latest)) => self.observe_latest(&latest),
-                        Ok(None) => {}
-                        Err(error) => {
-                            failure.get_or_insert(error);
-                        }
-                    },
+                match self.get(&format!("{}/latest", self.dir(&name))).await {
+                    Ok(Some(latest)) => self.observe_latest(&latest),
+                    Ok(None) => {}
                     Err(error) => {
                         failure.get_or_insert(error);
                     }
@@ -263,11 +284,20 @@ impl Lexicon {
         failure.map_or(Ok(()), Err)
     }
 
-    fn disk(&self) -> laravel::Result<Disk> {
-        match &self.config.disk {
-            Some(name) => storage::disk(name),
-            None => storage::default_disk(),
-        }
+    /// The file's contents, or `None` when it's missing.
+    async fn get(&self, path: &str) -> Result<Option<Bytes>> {
+        self.storage.get(path).await
+    }
+
+    /// The names of the files in `dir`.
+    async fn files(&self, dir: &str) -> Result<Vec<String>> {
+        Ok(self
+            .storage
+            .files(dir)
+            .await?
+            .iter()
+            .map(|path| file_name(path))
+            .collect())
     }
 
     fn dir(&self, name: &str) -> String {
@@ -283,8 +313,9 @@ impl Lexicon {
     /// its files.
     /// It names the write's version, or a new one for a compaction, so other processes'
     /// clocks move past it.
-    async fn touch(&self, disk: &Disk, dir: &str, version: Ulid) -> laravel::Result<()> {
-        disk.put(&format!("{dir}/latest"), version.to_string().into_bytes())
+    async fn touch(&self, dir: &str, version: Ulid) -> Result<()> {
+        self.storage
+            .put(&format!("{dir}/latest"), Bytes::from(version.to_string()))
             .await
     }
 
@@ -332,7 +363,7 @@ impl Lexicon {
     /// Compact the index, loading it if this process hasn't, then forget the writes this process
     /// made while it wasn't loaded. The index stays loaded while writes continue, so an import's
     /// compactions don't each read it again, and a refresh drops it once they stop.
-    async fn compact_written(&self, name: &str, shard: &Shard) -> laravel::Result<()> {
+    async fn compact_written(&self, name: &str, shard: &Shard) -> Result<()> {
         let (writes, bytes) = (
             shard.unloaded_writes.load(Ordering::Acquire),
             shard.unloaded_bytes.load(Ordering::Acquire),
@@ -400,8 +431,8 @@ impl Lexicon {
         )
     }
 
-    /// The index of `index`, loaded from the disk on first use.
-    async fn shard(&self, index: &Index) -> laravel::Result<Arc<Shard>> {
+    /// The index of `index`, loaded from the storage on first use.
+    async fn shard(&self, index: &Index) -> Result<Arc<Shard>> {
         let shard = self.entry(index);
         if !read(&shard.state).loaded {
             self.load(&index.name, &shard, true).await?;
@@ -414,16 +445,17 @@ impl Lexicon {
     /// compact in the background once that makes compaction due. A process that hasn't loaded
     /// the index, such as a queue worker, only stores the change, and loads the index to compact
     /// once its own writes make compaction due.
-    async fn write(self: &Arc<Self>, index: &Index, change: Change) -> laravel::Result<()> {
+    async fn write(self: &Arc<Self>, index: &Index, change: Change) -> Result<()> {
         let shard = self.entry(index);
-        let disk = self.disk()?;
         let dir = self.dir(&index.name);
         let version = self.version();
         let file = format!("{version}.json");
         let bytes = serde_json::to_vec(&change)?;
         let size = bytes.len();
-        disk.put(&format!("{dir}/log/{file}"), bytes).await?;
-        self.touch(&disk, &dir, version).await?;
+        self.storage
+            .put(&format!("{dir}/log/{file}"), Bytes::from(bytes))
+            .await?;
+        self.touch(&dir, version).await?;
 
         shard.writes.fetch_add(1, Ordering::Relaxed);
         let due = {
@@ -443,11 +475,11 @@ impl Lexicon {
         if due && !shard.scheduled.swap(true, Ordering::AcqRel) {
             let lexicon = Arc::clone(self);
             let name = index.name.clone();
-            laravel::task::background(async move {
+            self.host.background(Box::pin(async move {
                 let compacted = lexicon.compact_written(&name, &shard).await;
                 shard.scheduled.store(false, Ordering::Release);
                 compacted
-            })?;
+            }))?;
         }
 
         Ok(())
@@ -457,14 +489,14 @@ impl Lexicon {
     /// returning whether the log files no manifest covers are due for compaction. Unless `force`
     /// is set, it skips all of that while the index's `latest` file is as it was when this
     /// process last read it, for up to [`LIST_ANYWAY_AFTER`].
-    async fn load(&self, name: &str, shard: &Shard, force: bool) -> laravel::Result<bool> {
+    async fn load(&self, name: &str, shard: &Shard, force: bool) -> Result<bool> {
         let _refreshing = shard.refreshing.lock().await;
-        let disk = self.disk()?;
         let dir = self.dir(name);
 
         // A writer changes `latest` after storing its file, so a `latest` read before listing
         // that hasn't changed since means nothing new was stored since that listing...
-        let latest = get(&disk, &format!("{dir}/latest"))
+        let latest = self
+            .get(&format!("{dir}/latest"))
             .await?
             .map(|bytes| bytes.to_vec())
             .unwrap_or_default();
@@ -481,12 +513,8 @@ impl Lexicon {
         }
         let seen = Some((latest, Instant::now()));
 
-        let newest = newest_manifest(&disk, &dir).await?;
-        let listed: Vec<String> = disk
-            .files(&format!("{dir}/log"))
-            .map_ok(|path| file_name(&path))
-            .try_collect()
-            .await?;
+        let newest = self.newest_manifest(&dir).await?;
+        let listed = self.files(&format!("{dir}/log")).await?;
 
         // Another process deleted the index...
         if newest.is_none() && listed.is_empty() {
@@ -502,17 +530,18 @@ impl Lexicon {
         let current = read(&shard.state).manifest.clone();
         let mut rebuild = None;
         if let Some(file) = newest.filter(|newest| Some(newest) != current.as_ref()) {
-            let bytes = get(&disk, &format!("{dir}/manifest/{file}"))
+            let bytes = self
+                .get(&format!("{dir}/manifest/{file}"))
                 .await?
                 .ok_or_else(|| {
-                    laravel::Error::msg(format!(
+                    Error::msg(format!(
                         "the Lexicon manifest `{dir}/manifest/{file}` disappeared while loading; \
                          the next refresh reads the newer one"
                     ))
                 })?;
             let manifest: Manifest = serde_json::from_slice(&bytes)?;
             if manifest.format > MANIFEST_FORMAT {
-                return Err(laravel::Error::msg(format!(
+                return Err(Error::msg(format!(
                     "the Lexicon index `{name}` has manifest format {}, which a newer version of Lexicon wrote; \
                      deploy the newer version to every process",
                     manifest.format
@@ -539,7 +568,7 @@ impl Lexicon {
                     Some(segment) => Arc::clone(segment),
                     None => {
                         fetched = true;
-                        Arc::new(fetch_segment(&disk, &dir, id, &shard.schema).await?)
+                        Arc::new(self.fetch_segment(&dir, id, &shard.schema).await?)
                     }
                 };
                 segments.push((id.clone(), segment));
@@ -571,7 +600,7 @@ impl Lexicon {
                 continue;
             };
             // A compaction may have removed the file since the listing, into a newer segment...
-            let Some(bytes) = get(&disk, &format!("{dir}/log/{file}")).await? else {
+            let Some(bytes) = self.get(&format!("{dir}/log/{file}")).await? else {
                 continue;
             };
             let change: Change = serde_json::from_slice(&bytes)?;
@@ -615,234 +644,401 @@ impl Lexicon {
     /// Write the log files no manifest covers as a new segment, merging the small segments into it
     /// once there are [`MERGE_AT`], then write a manifest that lists them. It holds a cache lock
     /// so that two processes don't compact the same index at once.
-    async fn compact(&self, name: &str, shard: &Shard) -> laravel::Result<()> {
+    async fn compact(&self, name: &str, shard: &Shard) -> Result<()> {
         let _compacting = shard.compacting.lock().await;
         release_memory();
         let dir = self.dir(name);
-        laravel::cache::lock(&format!("lexicon:compact:{dir}"), 5.minutes())?
-            .get(async || {
-                // Read what another process compacted or wrote before taking the lock...
-                if !self.load(name, shard, true).await? {
-                    return Ok(());
-                }
-                let disk = self.disk()?;
-                let (base, previous, segments, live, memtable, covered, flushed) = {
-                    let state = read(&shard.state);
-                    (
-                        state.manifest.clone(),
-                        state.covered.iter().cloned().collect::<Vec<_>>(),
-                        state
-                            .segments
-                            .iter()
-                            .map(|(id, segment)| (id.clone(), Arc::clone(segment)))
-                            .collect::<Vec<_>>(),
-                        state.collection.live(),
-                        state.collection.memtable(),
-                        state.logs.keys().cloned().collect::<Vec<_>>(),
-                        state.collection.flushed(),
-                    )
-                };
+        let lock = format!("lexicon:compact:{dir}");
+        self.host
+            .locked(
+                &lock,
+                COMPACT_LOCK,
+                Box::pin(async {
+                    // Read what another process compacted or wrote before taking the lock...
+                    if !self.load(name, shard, true).await? {
+                        return Ok(());
+                    }
+                    let (base, previous, segments, live, memtable, covered, flushed) = {
+                        let state = read(&shard.state);
+                        (
+                            state.manifest.clone(),
+                            state.covered.iter().cloned().collect::<Vec<_>>(),
+                            state
+                                .segments
+                                .iter()
+                                .map(|(id, segment)| (id.clone(), Arc::clone(segment)))
+                                .collect::<Vec<_>>(),
+                            state.collection.live(),
+                            state.collection.memtable(),
+                            state.logs.keys().cloned().collect::<Vec<_>>(),
+                            state.collection.flushed(),
+                        )
+                    };
 
-                // A merge takes the segments still small enough to merge, smallest first, while
-                // the merged segment stays under `MERGE_BYTES`, so it never holds more than that
-                // twice while it runs...
-                let (segments, loaded): (Vec<String>, Vec<Arc<Segment>>) =
-                    segments.into_iter().unzip();
-                let counts: Vec<usize> = live
-                    .iter()
-                    .map(|live| live.iter().filter(|live| **live).count())
-                    .collect();
-                let most =
-                    MERGE_BYTES / (ROW_BYTES + shard.schema.dimensions.unwrap_or(0) as usize);
-                let mut small: Vec<usize> = (0..segments.len())
-                    .filter(|source| counts[*source] < most / 2)
-                    .collect();
-                // A segment this process built again from its documents is rewritten, so later
-                // processes needn't build it again, as many at a time as fit `MERGE_BYTES`...
-                let mut merging = vec![false; segments.len()];
-                let mut rows = memtable.len();
-                for source in (0..segments.len()).filter(|source| loaded[*source].rebuilt) {
-                    if !merging.contains(&true) || rows + counts[source] <= most {
-                        rows += counts[source];
-                        merging[source] = true;
-                    }
-                }
-                small.retain(|source| !merging[*source]);
-                if small.len() + 1 >= MERGE_AT {
-                    small.sort_by_key(|source| counts[*source]);
-                    for (taken, source) in small.into_iter().enumerate() {
-                        if taken >= 2 && rows + counts[source] > most {
-                            break;
-                        }
-                        rows += counts[source];
-                        merging[source] = true;
-                    }
-                }
-
-                // ...keeps each key's newest copy, reading one segment's documents at a time, and
-                // drops deletions older than any write that could still be racing them, unless a
-                // segment it leaves holds an older copy that the deletion still hides...
-                let forget_before = Ulid::from_datetime(SystemTime::now() - KEEP_DELETIONS_FOR);
-                let mut forget = HashSet::new();
-                if merging.contains(&true) {
-                    for (source, segment) in loaded.iter().enumerate() {
-                        for slot in (0..segment.len()).filter(|slot| {
-                            merging[source]
-                                && live[source][*slot]
-                                && segment.deleted[*slot]
-                                && segment.versions[*slot] < forget_before
-                        }) {
-                            forget.insert(segment.keys.get(slot).to_json().to_string());
-                        }
-                    }
-                    forget.extend(
-                        memtable
-                            .iter()
-                            .filter(|entry| entry.fields.is_none() && entry.version < forget_before)
-                            .map(|entry| entry.key.to_string()),
-                    );
-                    for (source, segment) in loaded.iter().enumerate() {
-                        if !merging[source] && !forget.is_empty() {
-                            for slot in 0..segment.len() {
-                                forget.remove(&segment.keys.get(slot).to_json().to_string());
-                            }
-                        }
-                    }
-                }
-                let forget = Arc::new(forget);
-                let keep = move |entry: &collection::Entry| {
-                    entry.fields.is_some() || !forget.contains(&entry.key.to_string())
-                };
-
-                let mut builder = Builder::new(&shard.schema);
-                let embedded = memtable
-                    .iter()
-                    .filter(|entry| entry.embedding.is_some())
-                    .count()
-                    + loaded
+                    // A merge takes the segments still small enough to merge, smallest first, while
+                    // the merged segment stays under `MERGE_BYTES`, so it never holds more than that
+                    // twice while it runs...
+                    let (segments, loaded): (Vec<String>, Vec<Arc<Segment>>) =
+                        segments.into_iter().unzip();
+                    let counts: Vec<usize> = live
                         .iter()
-                        .zip(&live)
-                        .zip(&merging)
-                        .filter(|(_, merging)| **merging)
-                        .map(|((segment, live), _)| segment.vectors.live(live))
-                        .sum::<usize>();
-                builder.reserve_vectors(embedded);
-                let mut docs = DocsWriter::default();
-                // ...with each embedding from the loaded segment's vectors...
-                let mut listed = Vec::new();
-                for (((id, live), segment), merging) in
-                    segments.into_iter().zip(live).zip(loaded).zip(merging)
-                {
-                    if !merging {
-                        listed.push(id);
-                        continue;
-                    }
-                    let bytes = get(&disk, &format!("{dir}/segments/{id}.docs"))
-                        .await?
-                        .ok_or_else(|| missing(&dir, &id))?;
-                    let keep = keep.clone();
-                    (builder, docs) = laravel::task::spawn_blocking(move || {
-                        let mut slot = 0;
-                        segment::read_docs(&bytes, |mut entry| {
-                            if *live.get(slot).ok_or_else(corrupt)? && keep(&entry) {
-                                entry.embedding = segment.vectors.get(slot as u32);
-                                builder.push(&entry);
-                                docs.push(&entry)?;
-                            }
-                            slot += 1;
-                            Ok(())
-                        })?;
-                        if slot != live.len() {
-                            return Err(corrupt());
+                        .map(|live| live.iter().filter(|live| **live).count())
+                        .collect();
+                    let most =
+                        MERGE_BYTES / (ROW_BYTES + shard.schema.dimensions.unwrap_or(0) as usize);
+                    let mut small: Vec<usize> = (0..segments.len())
+                        .filter(|source| counts[*source] < most / 2)
+                        .collect();
+                    // A segment this process built again from its documents is rewritten, so later
+                    // processes needn't build it again, as many at a time as fit `MERGE_BYTES`...
+                    let mut merging = vec![false; segments.len()];
+                    let mut rows = memtable.len();
+                    for source in (0..segments.len()).filter(|source| loaded[*source].rebuilt) {
+                        if !merging.contains(&true) || rows + counts[source] <= most {
+                            rows += counts[source];
+                            merging[source] = true;
                         }
-                        Ok::<_, laravel::Error>((builder, docs))
+                    }
+                    small.retain(|source| !merging[*source]);
+                    if small.len() + 1 >= MERGE_AT {
+                        small.sort_by_key(|source| counts[*source]);
+                        for (taken, source) in small.into_iter().enumerate() {
+                            if taken >= 2 && rows + counts[source] > most {
+                                break;
+                            }
+                            rows += counts[source];
+                            merging[source] = true;
+                        }
+                    }
+
+                    // ...keeps each key's newest copy, reading one segment's documents at a time, and
+                    // drops deletions older than any write that could still be racing them, unless a
+                    // segment it leaves holds an older copy that the deletion still hides...
+                    let forget_before = Ulid::from_datetime(SystemTime::now() - KEEP_DELETIONS_FOR);
+                    let mut forget = HashSet::new();
+                    if merging.contains(&true) {
+                        for (source, segment) in loaded.iter().enumerate() {
+                            for slot in (0..segment.len()).filter(|slot| {
+                                merging[source]
+                                    && live[source][*slot]
+                                    && segment.deleted[*slot]
+                                    && segment.versions[*slot] < forget_before
+                            }) {
+                                forget.insert(segment.keys.get(slot).to_json().to_string());
+                            }
+                        }
+                        forget.extend(
+                            memtable
+                                .iter()
+                                .filter(|entry| {
+                                    entry.fields.is_none() && entry.version < forget_before
+                                })
+                                .map(|entry| entry.key.to_string()),
+                        );
+                        for (source, segment) in loaded.iter().enumerate() {
+                            if !merging[source] && !forget.is_empty() {
+                                for slot in 0..segment.len() {
+                                    forget.remove(&segment.keys.get(slot).to_json().to_string());
+                                }
+                            }
+                        }
+                    }
+                    let forget = Arc::new(forget);
+                    let keep = move |entry: &collection::Entry| {
+                        entry.fields.is_some() || !forget.contains(&entry.key.to_string())
+                    };
+
+                    let mut builder = Builder::new(&shard.schema);
+                    let embedded = memtable
+                        .iter()
+                        .filter(|entry| entry.embedding.is_some())
+                        .count()
+                        + loaded
+                            .iter()
+                            .zip(&live)
+                            .zip(&merging)
+                            .filter(|(_, merging)| **merging)
+                            .map(|((segment, live), _)| segment.vectors.live(live))
+                            .sum::<usize>();
+                    builder.reserve_vectors(embedded);
+                    let mut docs = DocsWriter::default();
+                    // ...with each embedding from the loaded segment's vectors...
+                    let mut listed = Vec::new();
+                    for (((id, live), segment), merging) in
+                        segments.into_iter().zip(live).zip(loaded).zip(merging)
+                    {
+                        if !merging {
+                            listed.push(id);
+                            continue;
+                        }
+                        let bytes = self
+                            .get(&format!("{dir}/segments/{id}.docs"))
+                            .await?
+                            .ok_or_else(|| missing(&dir, &id))?;
+                        let keep = keep.clone();
+                        (builder, docs) = tokio::task::spawn_blocking(move || {
+                            let mut slot = 0;
+                            segment::read_docs(&bytes, |mut entry| {
+                                if *live.get(slot).ok_or_else(corrupt)? && keep(&entry) {
+                                    entry.embedding = segment.vectors.get(slot as u32);
+                                    builder.push(&entry);
+                                    docs.push(&entry)?;
+                                }
+                                slot += 1;
+                                Ok(())
+                            })?;
+                            if slot != live.len() {
+                                return Err(corrupt());
+                            }
+                            Ok::<_, Error>((builder, docs))
+                        })
+                        .await??;
+                    }
+                    let built = tokio::task::spawn_blocking(move || {
+                        for entry in memtable.iter().filter(|entry| keep(entry)) {
+                            builder.push(entry);
+                            docs.push(entry)?;
+                        }
+                        if builder.is_empty() {
+                            return Ok(None);
+                        }
+                        Ok::<_, Error>(Some((Arc::new(builder.finish()), docs.finish())))
                     })
                     .await??;
-                }
-                let built = laravel::task::spawn_blocking(move || {
-                    for entry in memtable.iter().filter(|entry| keep(entry)) {
-                        builder.push(entry);
-                        docs.push(entry)?;
-                    }
-                    if builder.is_empty() {
-                        return Ok(None);
-                    }
-                    Ok::<_, laravel::Error>(Some((Arc::new(builder.finish()), docs.finish())))
-                })
-                .await??;
 
-                if let Some((segment, docs)) = built {
-                    let id = self.version().to_string();
-                    disk.put(&format!("{dir}/segments/{id}.docs"), docs).await?;
-                    // The merged segments' buffers are gone by now, so stream the `.idx` file
-                    // rather than encoding all of it beside the segment...
-                    let idx = Arc::clone(&segment).encode()?;
-                    disk.write_stream(&format!("{dir}/segments/{id}.idx"), idx)
+                    if let Some((segment, docs)) = built {
+                        let id = self.version().to_string();
+                        self.storage
+                            .put(&format!("{dir}/segments/{id}.docs"), Bytes::from(docs))
+                            .await?;
+                        // The merged segments' buffers are gone by now, so stream the `.idx` file
+                        // rather than encoding all of it beside the segment...
+                        let idx = Arc::clone(&segment).encode()?;
+                        self.storage
+                            .put_chunks(&format!("{dir}/segments/{id}.idx"), idx)
+                            .await?;
+                        write(&shard.state).built.insert(id.clone(), segment);
+                        listed.push(id);
+                    }
+
+                    // Another compactor wrote a manifest since this one loaded: its manifest wins, and
+                    // the logs stay for the next compaction...
+                    if self.newest_manifest(&dir).await? != base {
+                        return Ok(());
+                    }
+                    let manifest = Manifest {
+                        format: if shard.schema.dimensions.is_some() {
+                            MANIFEST_FORMAT
+                        } else {
+                            1
+                        },
+                        flushed,
+                        segments: listed,
+                        covered,
+                    };
+                    let file = format!("{}.json", self.version());
+                    self.storage
+                        .put(
+                            &format!("{dir}/manifest/{file}"),
+                            Bytes::from(serde_json::to_vec(&manifest)?),
+                        )
                         .await?;
-                    write(&shard.state).built.insert(id.clone(), segment);
-                    listed.push(id);
-                }
+                    self.touch(&dir, self.version()).await?;
 
-                // Another compactor wrote a manifest since this one loaded: its manifest wins, and
-                // the logs stay for the next compaction...
-                if newest_manifest(&disk, &dir).await? != base {
-                    return Ok(());
-                }
-                let manifest = Manifest {
-                    format: if shard.schema.dimensions.is_some() {
-                        MANIFEST_FORMAT
-                    } else {
-                        1
-                    },
-                    flushed,
-                    segments: listed,
-                    covered,
-                };
-                let file = format!("{}.json", self.version());
-                disk.put(
-                    &format!("{dir}/manifest/{file}"),
-                    serde_json::to_vec(&manifest)?,
-                )
-                .await?;
-                self.touch(&disk, &dir, self.version()).await?;
-
-                // The base manifest's segments, or a merge of them, hold the logs it covered...
-                for log in previous {
-                    disk.delete(&format!("{dir}/log/{log}")).await?;
-                }
-                let expired = |path: &str| {
-                    let stem = file_name(path);
-                    let stem = stem.split('.').next().unwrap_or_default();
-                    Ulid::from_string(stem).is_ok_and(|id| {
-                        SystemTime::now()
-                            .duration_since(id.datetime())
-                            .is_ok_and(|age| age > GRACE)
-                    })
-                };
-                let manifests: Vec<String> =
-                    disk.files(&format!("{dir}/manifest")).try_collect().await?;
-                for path in manifests {
-                    if file_name(&path) != file && expired(&path) {
-                        disk.delete(&path).await?;
+                    // The base manifest's segments, or a merge of them, hold the logs it covered...
+                    for log in previous {
+                        self.storage.delete(&format!("{dir}/log/{log}")).await?;
                     }
-                }
-                let files: Vec<String> =
-                    disk.files(&format!("{dir}/segments")).try_collect().await?;
-                for path in files {
-                    let name = file_name(&path);
-                    let id = name.split('.').next().unwrap_or_default();
-                    if !manifest.segments.iter().any(|listed| listed == id) && expired(&path) {
-                        disk.delete(&path).await?;
+                    let expired = |path: &str| {
+                        let stem = file_name(path);
+                        let stem = stem.split('.').next().unwrap_or_default();
+                        Ulid::from_string(stem).is_ok_and(|id| {
+                            SystemTime::now()
+                                .duration_since(id.datetime())
+                                .is_ok_and(|age| age > GRACE)
+                        })
+                    };
+                    let manifests = self.storage.files(&format!("{dir}/manifest")).await?;
+                    for path in manifests {
+                        if file_name(&path) != file && expired(&path) {
+                            self.storage.delete(&path).await?;
+                        }
                     }
-                }
+                    let files = self.storage.files(&format!("{dir}/segments")).await?;
+                    for path in files {
+                        let name = file_name(&path);
+                        let id = name.split('.').next().unwrap_or_default();
+                        if !manifest.segments.iter().any(|listed| listed == id) && expired(&path) {
+                            self.storage.delete(&path).await?;
+                        }
+                    }
 
-                self.load(name, shard, true).await?;
-                Ok(())
-            })
+                    self.load(name, shard, true).await?;
+                    Ok(())
+                }),
+            )
             .await?;
         release_memory();
 
         Ok(())
+    }
+
+    /// The name of the index's newest manifest file, if it has one.
+    async fn newest_manifest(&self, dir: &str) -> Result<Option<String>> {
+        Ok(self
+            .files(&format!("{dir}/manifest"))
+            .await?
+            .into_iter()
+            .filter(|file| file.ends_with(".json"))
+            .max())
+    }
+
+    /// Read the segment `id`, building it again from its documents when it was built for other
+    /// fields or another tokenizer.
+    async fn fetch_segment(&self, dir: &str, id: &str, schema: &Schema) -> Result<Segment> {
+        let bytes = self
+            .get(&format!("{dir}/segments/{id}.idx"))
+            .await?
+            .ok_or_else(|| missing(dir, id))?;
+        let segment = tokio::task::spawn_blocking(move || Segment::decode(&bytes)).await??;
+        if segment.fits(schema) {
+            return Ok(segment);
+        }
+
+        let bytes = self
+            .get(&format!("{dir}/segments/{id}.docs"))
+            .await?
+            .ok_or_else(|| missing(dir, id))?;
+        // The old segment's vectors keep each embedding, unless the dimensions changed...
+        let mut builder = Builder::new(schema);
+        tokio::task::spawn_blocking(move || {
+            let mut slot = 0;
+            segment::read_docs(&bytes, |mut entry| {
+                entry.embedding = segment.vectors.get(slot);
+                builder.push(&entry);
+                slot += 1;
+                Ok(())
+            })?;
+            Ok::<_, Error>(Segment {
+                rebuilt: true,
+                ..builder.finish()
+            })
+        })
+        .await?
+    }
+
+    /// Store `documents` in the index, each replacing any document with the same key. An
+    /// embedding of zeros, or in an index without dimensions, is left out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage can't be written.
+    pub async fn upsert(self: &Arc<Self>, index: &Index, documents: Vec<Document>) -> Result<()> {
+        if documents.is_empty() {
+            return Ok(());
+        }
+        // The embedding is stored as 8-bit codes...
+        let mut embeddings = Vec::with_capacity(documents.len());
+        let documents = documents
+            .into_iter()
+            .map(|document| {
+                embeddings.push(
+                    index
+                        .dimensions
+                        .and(document.embedding)
+                        .and_then(|vector| Embedding::of(&vector)),
+                );
+                (document.key, document.fields)
+            })
+            .collect();
+        if embeddings.iter().all(Option::is_none) {
+            embeddings.clear();
+        }
+
+        self.write(
+            index,
+            Change::Upsert {
+                documents,
+                embeddings,
+            },
+        )
+        .await
+    }
+
+    /// Remove the documents with `keys` from the index.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage can't be written.
+    pub async fn delete(self: &Arc<Self>, index: &Index, keys: Vec<Json>) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+
+        self.write(index, Change::Delete { keys }).await
+    }
+
+    /// Remove every document from the index.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage can't be written.
+    pub async fn flush(self: &Arc<Self>, index: &Index) -> Result<()> {
+        self.write(index, Change::Flush).await
+    }
+
+    /// The documents in the index that match `query`, loading the index from the storage on
+    /// first use.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the query ranks by meaning without an embedding, or by text in an index
+    /// without text fields, or when the index can't be loaded.
+    pub async fn search(&self, index: &Index, query: &Query<'_>) -> Result<Results> {
+        let plan = collection::plan(index, query)?;
+        let shard = self.entry(index);
+        shard.searched.store(true, Ordering::Release);
+        let shard = self.shard(index).await?;
+        let started = Instant::now();
+
+        // Most searches share the lock; the first search after new words reach the memtable
+        // puts them in order under the exclusive one...
+        let found = {
+            let state = read(&shard.state);
+            state
+                .collection
+                .ready(query)
+                .then(|| state.collection.search(index, query, &plan))
+        };
+        let (keys, total, raw) = found.unwrap_or_else(|| {
+            let mut state = write(&shard.state);
+            state.collection.prepare();
+            state.collection.search(index, query, &plan)
+        });
+        shard.searches.fetch_add(1, Ordering::Relaxed);
+        shard.search_micros.fetch_add(
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+
+        Ok(Results { keys, total, raw })
+    }
+
+    /// Get ready to search and write the index, without reading the storage: an index needs no
+    /// settings, because it reads its fields from `index`.
+    pub fn register(&self, index: &Index) {
+        self.entry(index);
+    }
+
+    /// Delete the index from memory and the storage, returning whether the storage held it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage can't be written.
+    pub async fn delete_index(&self, name: &str) -> Result<bool> {
+        lock(&self.indexes).remove(name);
+        self.dashboard.forget_indexes();
+        self.storage.delete_directory(&self.dir(name)).await
     }
 }
 
@@ -864,178 +1060,10 @@ fn release_memory() {
     }
 }
 
-/// The search engine that `SEARCH_ENGINE=lexicon` chooses, backed by the application's
-/// [`Lexicon`].
-pub(crate) struct LexiconEngine(pub(crate) Arc<Lexicon>);
-
-impl Engine for LexiconEngine {
-    async fn upsert(&self, index: &Index, documents: &[Document]) -> laravel::Result<()> {
-        if documents.is_empty() {
-            return Ok(());
-        }
-        // The embedding leaves the fields, to be stored as 8-bit codes...
-        let mut embeddings = Vec::with_capacity(documents.len());
-        let documents = documents
-            .iter()
-            .map(|document| {
-                let mut fields = document.fields.clone();
-                let embedding = index
-                    .dimensions
-                    .and_then(|_| fields.remove(EMBEDDING_COLUMN))
-                    .and_then(|vector| Embedding::from_json(&vector));
-                embeddings.push(embedding);
-                (document.key.clone(), fields)
-            })
-            .collect();
-        if embeddings.iter().all(Option::is_none) {
-            embeddings.clear();
-        }
-
-        self.0
-            .write(
-                index,
-                Change::Upsert {
-                    documents,
-                    embeddings,
-                },
-            )
-            .await
-    }
-
-    async fn delete(&self, index: &Index, keys: &[Json]) -> laravel::Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-
-        self.0
-            .write(
-                index,
-                Change::Delete {
-                    keys: keys.to_vec(),
-                },
-            )
-            .await
-    }
-
-    async fn search(&self, index: &Index, search: &Search) -> laravel::Result<Hits> {
-        let plan = collection::plan(index, search)?;
-        let shard = self.0.entry(index);
-        shard.searched.store(true, Ordering::Release);
-        let shard = self.0.shard(index).await?;
-        let started = Instant::now();
-
-        // Most searches share the lock; the first search after new words reach the memtable
-        // puts them in order under the exclusive one...
-        let found = {
-            let state = read(&shard.state);
-            state
-                .collection
-                .ready(search)
-                .then(|| state.collection.search(index, search, &plan))
-        };
-        let (keys, total, raw) = found.unwrap_or_else(|| {
-            let mut state = write(&shard.state);
-            state.collection.prepare();
-            state.collection.search(index, search, &plan)
-        });
-        shard.searches.fetch_add(1, Ordering::Relaxed);
-        shard.search_micros.fetch_add(
-            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-
-        Ok(Hits::new(keys, total).raw(raw))
-    }
-
-    async fn flush(&self, index: &Index) -> laravel::Result<()> {
-        self.0.write(index, Change::Flush).await
-    }
-
-    async fn sync_index(&self, index: &Index) -> laravel::Result<()> {
-        // An index needs no settings: it reads the model's marks...
-        self.0.entry(index);
-
-        Ok(())
-    }
-
-    async fn delete_index(&self, name: &str) -> laravel::Result<bool> {
-        lock(&self.0.indexes).remove(name);
-        self.0.dashboard.forget_indexes();
-        let disk = self.0.disk()?;
-        let dir = self.0.dir(name);
-        if !disk.directory_exists(&dir).await? {
-            return Ok(false);
-        }
-        disk.delete_directory(&dir).await?;
-
-        Ok(true)
-    }
-}
-
-/// The name of the index's newest manifest file, if it has one.
-async fn newest_manifest(disk: &Disk, dir: &str) -> laravel::Result<Option<String>> {
-    let files: Vec<String> = disk
-        .files(&format!("{dir}/manifest"))
-        .map_ok(|path| file_name(&path))
-        .try_collect()
-        .await?;
-
-    Ok(files
-        .into_iter()
-        .filter(|file| file.ends_with(".json"))
-        .max())
-}
-
-/// Read the segment `id`, building it again from its documents when it was built for other
-/// marks or another tokenizer.
-async fn fetch_segment(
-    disk: &Disk,
-    dir: &str,
-    id: &str,
-    schema: &Schema,
-) -> laravel::Result<Segment> {
-    let bytes = get(disk, &format!("{dir}/segments/{id}.idx"))
-        .await?
-        .ok_or_else(|| missing(dir, id))?;
-    let segment = laravel::task::spawn_blocking(move || Segment::decode(&bytes)).await??;
-    if segment.fits(schema) {
-        return Ok(segment);
-    }
-
-    let bytes = get(disk, &format!("{dir}/segments/{id}.docs"))
-        .await?
-        .ok_or_else(|| missing(dir, id))?;
-    // The old segment's vectors keep each embedding, unless the dimensions changed...
-    let mut builder = Builder::new(schema);
-    laravel::task::spawn_blocking(move || {
-        let mut slot = 0;
-        segment::read_docs(&bytes, |mut entry| {
-            entry.embedding = segment.vectors.get(slot);
-            builder.push(&entry);
-            slot += 1;
-            Ok(())
-        })?;
-        Ok::<_, laravel::Error>(Segment {
-            rebuilt: true,
-            ..builder.finish()
-        })
-    })
-    .await?
-}
-
-fn missing(dir: &str, id: &str) -> laravel::Error {
-    laravel::Error::msg(format!(
+fn missing(dir: &str, id: &str) -> Error {
+    Error::msg(format!(
         "the Lexicon segment `{dir}/segments/{id}` is missing; the next refresh reads the newest manifest"
     ))
-}
-
-/// The file's contents, or `None` when it's missing.
-async fn get(disk: &Disk, path: &str) -> laravel::Result<Option<laravel::storage::Bytes>> {
-    match disk.get_with_limit(path, READ_LIMIT).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.is::<NotFound>() => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 fn file_name(path: &str) -> String {

@@ -8,7 +8,8 @@
 //
 // - `config.rs`: configuration sections, read from environment variables.
 // - `provider.rs`: the service provider that registers everything below with the application.
-// - `engine/`: the search engine, its in-memory index, and its storage format.
+// - `engine.rs`: the search engine, `lexicon-engine`, on a storage disk and as a `laravel::search`
+//   engine.
 // - `http/`, `routes/`: the dashboard's handlers, middleware, and routes.
 // - `services/`: the dashboard's gate.
 
@@ -20,6 +21,6 @@ mod routes;
 mod services;
 
 pub use config::LexiconConfig;
-pub use engine::{IndexStats, Lexicon, SegmentStats};
+pub use lexicon_engine::{IndexStats, Lexicon, SegmentStats};
 pub use provider::LexiconServiceProvider;
 pub use services::dashboard::{Dashboard, DashboardGate};
