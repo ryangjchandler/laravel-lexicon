@@ -69,7 +69,7 @@ pub(crate) fn router(apps: Arc<Apps>, storage: ObjectStorage, writer: bool) -> R
         ));
 
     Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .merge(api)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
@@ -276,6 +276,18 @@ impl Scope {
 /// segments, sizes, and searches.
 async fn indexes(Extension(state): Shared) -> ApiResult<Json<Value>> {
     Ok(Json(json!({ "indexes": state.app.lexicon.stats().await? })))
+}
+
+/// `GET /health`: whether the server is up, and its memory against its container's limit, for
+/// whatever runs it to show and to size it up before it runs out. It needs no key.
+async fn health() -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "memory": {
+            "resident_bytes": lexicon_engine::resident_bytes(),
+            "limit_bytes": lexicon_engine::limit_bytes(),
+        },
+    }))
 }
 
 /// A writer's answer to what only the server does.

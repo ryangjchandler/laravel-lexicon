@@ -1056,6 +1056,29 @@ impl Lexicon {
     }
 }
 
+/// This process's resident memory, where the system reports it, such as on Linux.
+#[must_use]
+pub fn resident_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    let kibibytes: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+
+    Some(kibibytes * 1024)
+}
+
+/// The container's memory limit, where cgroups set one.
+#[must_use]
+pub fn limit_bytes() -> Option<u64> {
+    [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .iter()
+    .find_map(|path| std::fs::read_to_string(path).ok()?.trim().parse().ok())
+    // cgroup v1 reports no limit as a huge number...
+    .filter(|limit| *limit < 1 << 60)
+}
+
 /// Hand freed memory back to the operating system, after reading segments, and before and after a
 /// compaction. glibc's
 /// allocator keeps freed memory for the thread that freed it, so on a small instance, the writes

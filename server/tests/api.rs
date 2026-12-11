@@ -187,8 +187,15 @@ async fn requests_need_the_key_and_valid_input() {
     let server = server(&store);
     let api = &server.router;
 
-    let (status, _) = call_with(api, Method::GET, "/health", None, None).await;
+    let (status, health) = call_with(api, Method::GET, "/health", None, None).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+    if cfg!(target_os = "linux") {
+        assert!(
+            health["memory"]["resident_bytes"].as_u64().unwrap() > 0,
+            "{health}"
+        );
+    }
     let (status, _) = call_with(api, Method::GET, "/indexes", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = call_with(api, Method::GET, "/indexes", None, Some("wrong")).await;

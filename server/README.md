@@ -73,6 +73,8 @@ This creates the app if it's missing and prints a new key. The app's other keys 
 
 Every body is JSON. Errors return `{"error": "..."}` with a 4xx or 5xx status.
 
+**`GET /health`** needs no key. It returns `{"status": "ok", "memory": {"resident_bytes": ..., "limit_bytes": ...}}`: the process's resident memory and its container's memory limit, or `null` where the system doesn't report one. Whatever runs the server can use it to show memory use and move to a larger size before the server runs out.
+
 **`PUT /indexes/{name}`** creates an index or changes its settings. Sending the same settings again changes nothing, so a deploy can send them every time. If the fields change, the index's segments are rebuilt on its next load.
 
 ```json

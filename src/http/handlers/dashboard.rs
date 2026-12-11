@@ -35,29 +35,8 @@ pub async fn stats(
             "compact_after": config.compact_after,
         },
         "memory": {
-            "resident_bytes": resident_bytes(),
-            "limit_bytes": limit_bytes(),
+            "resident_bytes": lexicon_engine::resident_bytes(),
+            "limit_bytes": lexicon_engine::limit_bytes(),
         },
     })))
-}
-
-/// This process's resident memory, where the system reports it.
-fn resident_bytes() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
-    let kibibytes: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-
-    Some(kibibytes * 1024)
-}
-
-/// The container's memory limit, such as a Laravel Cloud instance's, where cgroups set one.
-fn limit_bytes() -> Option<u64> {
-    [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ]
-    .iter()
-    .find_map(|path| std::fs::read_to_string(path).ok()?.trim().parse().ok())
-    // cgroup v1 reports no limit as a huge number...
-    .filter(|limit| *limit < 1 << 60)
 }
