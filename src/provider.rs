@@ -38,6 +38,7 @@ impl ServiceProvider for LexiconServiceProvider {
                 Options {
                     path: config.path.clone(),
                     compact_after: config.compact_after,
+                    compact: true,
                 },
                 DiskStorage(config.disk.clone()),
                 LaravelHost,

@@ -40,17 +40,29 @@ struct Scope {
 
 type Shared = Extension<Scope>;
 
-pub(crate) fn router(apps: Arc<Apps>, storage: ObjectStorage) -> Router {
+pub(crate) fn router(apps: Arc<Apps>, storage: ObjectStorage, writer: bool) -> Router {
     let state = Arc::new(Inner { apps, storage });
-    let api = Router::new()
-        .route("/indexes", get(indexes))
-        .route(
-            "/indexes/{name}",
-            get(get_settings).put(put_settings).delete(delete_index),
-        )
+    // A writer serves only what it can do without loading an index...
+    let api = if writer {
+        Router::new()
+            .route("/indexes", get(only_on_server))
+            .route(
+                "/indexes/{name}",
+                get(get_settings).put(put_settings).delete(only_on_server),
+            )
+            .route("/indexes/{name}/search", post(only_on_server))
+    } else {
+        Router::new()
+            .route("/indexes", get(indexes))
+            .route(
+                "/indexes/{name}",
+                get(get_settings).put(put_settings).delete(delete_index),
+            )
+            .route("/indexes/{name}/search", post(search))
+    };
+    let api = api
         .route("/indexes/{name}/documents", post(upsert).delete(flush))
         .route("/indexes/{name}/documents/delete", post(delete_documents))
-        .route("/indexes/{name}/search", post(search))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authorize,
@@ -264,6 +276,15 @@ impl Scope {
 /// segments, sizes, and searches.
 async fn indexes(Extension(state): Shared) -> ApiResult<Json<Value>> {
     Ok(Json(json!({ "indexes": state.app.lexicon.stats().await? })))
+}
+
+/// A writer's answer to what only the server does.
+async fn only_on_server() -> ApiError {
+    ApiError(
+        StatusCode::MISDIRECTED_REQUEST,
+        "this process is a writer, which only stores writes; send searches and index changes to the server"
+            .to_owned(),
+    )
 }
 
 /// `GET /indexes/{name}`: the index's settings.

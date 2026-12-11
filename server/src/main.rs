@@ -23,7 +23,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         path: env("LEXICON_PATH").unwrap_or(defaults.path),
         compact_after: parse("LEXICON_COMPACT_AFTER", defaults.compact_after)?,
         key: env("LEXICON_KEY"),
+        writer: match env("LEXICON_MODE").as_deref() {
+            None | Some("server") => false,
+            Some("writer") => true,
+            Some(other) => {
+                return Err(format!("`LEXICON_MODE={other}` isn't `server` or `writer`").into());
+            }
+        },
     };
+    let writer = config.writer;
     let refresh_every = Duration::from_millis(parse("LEXICON_REFRESH_EVERY_MS", 1000)?);
     let listen = env("LEXICON_LISTEN").unwrap_or_else(|| {
         format!(
@@ -50,29 +58,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Read writes stored straight to the storage, such as while this server was stopped, and
-    // compact the indexes whose logs are due...
+    // Read writes stored straight to the storage, such as by a writer while this server was
+    // stopped, and compact the indexes whose logs are due. A writer does neither...
     let stopping = CancellationToken::new();
     let server = Arc::new(server);
     let refresher = Arc::clone(&server);
     let refreshing = stopping.clone();
-    server.tasks.spawn(async move {
-        let mut ticks = tokio::time::interval(refresh_every);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                () = refreshing.cancelled() => break,
-                _ = ticks.tick() => {
-                    if let Err(error) = refresher.refresh().await {
-                        tracing::warn!(%error, "a refresh failed; the next one tries again");
+    if !writer {
+        server.tasks.spawn(async move {
+            let mut ticks = tokio::time::interval(refresh_every);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = refreshing.cancelled() => break,
+                    _ = ticks.tick() => {
+                        if let Err(error) = refresher.refresh().await {
+                            tracing::warn!(%error, "a refresh failed; the next one tries again");
+                        }
                     }
                 }
             }
-        }
-    });
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!(%listen, storage = %storage_url, "Lexicon is listening");
+    tracing::info!(%listen, storage = %storage_url, mode = if writer { "writer" } else { "server" }, "Lexicon is listening");
     axum::serve(listener, server.router.clone())
         .with_graceful_shutdown(shutdown())
         .await?;

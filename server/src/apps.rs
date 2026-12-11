@@ -54,6 +54,8 @@ pub(crate) struct Apps {
     storage: ObjectStorage,
     path: String,
     compact_after: usize,
+    /// Whether this process only stores writes, never loading or compacting an index.
+    writer: bool,
     tasks: TaskTracker,
     /// `LEXICON_KEY`, which opens the default app, or `None` to open it to every request.
     default_key: Option<String>,
@@ -98,6 +100,7 @@ impl Apps {
         storage: ObjectStorage,
         path: &str,
         compact_after: usize,
+        writer: bool,
         tasks: TaskTracker,
         default_key: Option<String>,
     ) -> Self {
@@ -105,6 +108,7 @@ impl Apps {
             storage,
             path: path.trim_matches('/').to_owned(),
             compact_after,
+            writer,
             tasks,
             default_key,
             apps: Mutex::new(HashMap::new()),
@@ -134,6 +138,7 @@ impl Apps {
                     Options {
                         path: path.clone(),
                         compact_after: self.compact_after,
+                        compact: !self.writer,
                     },
                     self.storage.clone(),
                     ServerHost::new(

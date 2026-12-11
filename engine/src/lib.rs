@@ -113,6 +113,9 @@ pub struct Options {
     pub path: String,
     /// How many log files an index collects before the engine compacts them into a segment.
     pub compact_after: usize,
+    /// Whether this process compacts. A process that only stores writes for another to compact
+    /// turns it off, so it never loads an index or writes a segment.
+    pub compact: bool,
 }
 
 impl Default for Options {
@@ -120,6 +123,7 @@ impl Default for Options {
         Self {
             path: "lexicon".to_owned(),
             compact_after: 100,
+            compact: true,
         }
     }
 }
@@ -263,7 +267,8 @@ impl Lexicon {
                         failure.get_or_insert(error);
                     }
                 }
-                if self.writes_due(&shard)
+                if self.config.compact
+                    && self.writes_due(&shard)
                     && let Err(error) = self.compact_written(&name, &shard).await
                 {
                     failure.get_or_insert(error);
@@ -271,8 +276,8 @@ impl Lexicon {
                 continue;
             }
             let refreshed = match self.load(&name, &shard, false).await {
-                Ok(true) => self.compact(&name, &shard).await,
-                Ok(false) => Ok(()),
+                Ok(true) if self.config.compact => self.compact(&name, &shard).await,
+                Ok(_) => Ok(()),
                 Err(error) => Err(error),
             };
             if let Err(error) = refreshed {
@@ -475,7 +480,7 @@ impl Lexicon {
                 self.writes_due(&shard)
             }
         };
-        if due && !shard.scheduled.swap(true, Ordering::AcqRel) {
+        if due && self.config.compact && !shard.scheduled.swap(true, Ordering::AcqRel) {
             let lexicon = Arc::clone(self);
             let name = index.name.clone();
             self.host.background(Box::pin(async move {

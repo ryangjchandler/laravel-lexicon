@@ -35,6 +35,10 @@ pub struct Config {
     /// A key that opens the default app, for a server with one app, or `None` to open the
     /// default app to requests without a key. Other apps' keys always work.
     pub key: Option<String>,
+    /// Whether this process is a writer: it stores documents, deletions, flushes, and settings
+    /// for a server to apply, but never searches, loads, or compacts an index. Any number of
+    /// writers can run beside one server, or while it's stopped.
+    pub writer: bool,
 }
 
 impl Default for Config {
@@ -44,6 +48,7 @@ impl Default for Config {
             path: options.path,
             compact_after: options.compact_after,
             key: None,
+            writer: false,
         }
     }
 }
@@ -63,10 +68,11 @@ impl Server {
             storage.clone(),
             &config.path,
             config.compact_after,
+            config.writer,
             tasks.clone(),
             config.key,
         ));
-        let router = api::router(Arc::clone(&apps), storage);
+        let router = api::router(Arc::clone(&apps), storage, config.writer);
 
         Self {
             router,

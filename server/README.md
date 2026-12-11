@@ -17,9 +17,16 @@ LEXICON_STORAGE=s3://my-bucket/search LEXICON_KEY=secret cargo run --release -p 
 | `LEXICON_LISTEN` | `0.0.0.0:$PORT`, or port 7700 | The address to listen on |
 | `LEXICON_PATH` | `lexicon` | The directory in the storage that holds the indexes |
 | `LEXICON_COMPACT_AFTER` | `100` | How many write log files an index collects before they are compacted into a segment |
+| `LEXICON_MODE` | `server` | `server`, or `writer` for a process that only stores writes; see below |
 | `LEXICON_REFRESH_EVERY_MS` | `1000` | How often the server reads writes that were stored without it, and compacts |
 
 On SIGTERM, the server finishes the requests in flight, the current refresh, and any running compactions before it exits.
+
+### Writers
+
+A process started with `LEXICON_MODE=writer` stores documents, deletions, flushes, and index settings in the storage, then returns. It never loads an index, compacts, or searches: searches, `GET /indexes`, and deleting an index get a 421 that points to the server. Writers keep no state, so any number can run, including while the server is stopped. The server reads their writes when it starts, or on its next refresh if it's running, and compacts them.
+
+A writer applies index settings it has already read until it restarts, so change settings through the server, or restart writers after changing them.
 
 ### With Docker
 

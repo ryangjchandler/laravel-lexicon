@@ -8,8 +8,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use lexicon_server::{Config, ObjectStorage, Server};
-use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
+use object_store::{ObjectStore, ObjectStoreExt};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -319,4 +319,82 @@ async fn apps_keep_their_indexes_apart() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_stores_writes_for_a_stopped_server() {
+    let store = Arc::new(InMemory::new());
+    let key = Some("secret");
+    let writer = Server::new(
+        Config {
+            key: Some("secret".to_owned()),
+            compact_after: 2,
+            writer: true,
+            ..Config::default()
+        },
+        ObjectStorage::new(Arc::clone(&store) as _),
+    );
+    let api = &writer.router;
+
+    // A writer takes settings and writes, past the point a server would compact...
+    let (status, _) = call_with(api, Method::PUT, "/indexes/posts", Some(settings()), key).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for id in 1..=5 {
+        let (status, _) = call_with(
+            api,
+            Method::POST,
+            "/indexes/posts/documents",
+            Some(json!({ "documents": [{ "key": id, "fields": { "title": format!("backup {id}") } }] })),
+            key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    call_with(
+        api,
+        Method::POST,
+        "/indexes/posts/documents/delete",
+        Some(json!({ "keys": [5] })),
+        key,
+    )
+    .await;
+    writer.tasks.close();
+    writer.tasks.wait().await;
+
+    // ...but never compacts, and sends searches to the server.
+    let segments = store
+        .list_with_delimiter(Some(&object_store::path::Path::from(
+            "lexicon/indexes/default/posts/segments",
+        )))
+        .await
+        .unwrap();
+    assert!(segments.objects.is_empty(), "a writer compacted");
+    let (status, _) = call_with(
+        api,
+        Method::POST,
+        "/indexes/posts/search",
+        Some(json!({})),
+        key,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+
+    // A server that starts later finds every write, and compacts them.
+    let server = server(&store);
+    let (_, found) = call(
+        &server.router,
+        Method::POST,
+        "/indexes/posts/search",
+        Some(json!({ "q": "backup" })),
+    )
+    .await;
+    assert_eq!(found["total"], 4);
+    server.refresh().await.unwrap();
+    let segments = store
+        .list_with_delimiter(Some(&object_store::path::Path::from(
+            "lexicon/indexes/default/posts/segments",
+        )))
+        .await
+        .unwrap();
+    assert!(!segments.objects.is_empty(), "the server didn't compact");
 }
