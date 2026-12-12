@@ -73,6 +73,22 @@ impl From<&Post> for PostDocument {
 }
 ```
 
+### Highlighting
+
+`laravel_lexicon::highlighter` marks the words a search matched in the models it loaded, by the same rules: typos, the last word's prefix, phrases, and leaving out typed filters such as `tags:database`. It works on text your app already has, so it reads no storage, and it works the same with `LEXICON_URL` set.
+
+```rust
+let posts = Post::search(&terms).paginate(15).await?;
+let highlighter = laravel_lexicon::highlighter::<Post>(&terms);
+
+for post in posts.items() {
+    let title = highlighter.highlight(&post.title, "<mark>", "</mark>");
+    let excerpt = highlighter.snippet(&post.body, 20, "<mark>", "</mark>");
+}
+```
+
+Both escape the text for HTML, and `snippet` returns the 20 words around the most matches, with `…` where it cut the text. `highlighter.matches(&text)` returns the matches' byte ranges instead, to mark them some other way.
+
 ## Semantic search
 
 Declare your model's embeddings and register an embedder, as [Laravel's search guide](https://laravel.com/rust/docs/search#embedding-your-models) describes, then run `search:import` to embed your existing rows:

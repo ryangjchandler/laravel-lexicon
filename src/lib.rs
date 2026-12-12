@@ -11,12 +11,14 @@
 // - `provider.rs`: the service provider that registers everything below with the application.
 // - `engine.rs`: the search engine, `lexicon-engine`, on a storage disk and as a `laravel::search`
 //   engine.
+// - `highlight.rs`: marks the words a search matched in a model's text.
 // - `remote.rs`: the `laravel::search` engine that sends everything to a Lexicon server.
 // - `http/`, `routes/`: the dashboard's handlers, middleware, and routes.
 // - `services/`: the dashboard's gate.
 
 mod config;
 mod engine;
+mod highlight;
 pub mod http;
 mod provider;
 mod remote;
@@ -24,6 +26,7 @@ mod routes;
 mod services;
 
 pub use config::LexiconConfig;
-pub use lexicon_engine::{IndexStats, Lexicon, SegmentStats};
+pub use highlight::highlighter;
+pub use lexicon_engine::{Highlighter, IndexStats, Lexicon, SegmentStats};
 pub use provider::LexiconServiceProvider;
 pub use services::dashboard::{Dashboard, DashboardGate};

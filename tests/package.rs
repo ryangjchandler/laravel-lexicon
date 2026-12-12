@@ -1496,3 +1496,29 @@ async fn with_a_server_url_the_dashboard_reports_the_servers_indexes() -> larave
     })
     .await
 }
+
+#[laravel::test]
+async fn the_highlighter_marks_what_a_search_matched_in_loaded_models() -> laravel::Result<()> {
+    let storage = Storage::new();
+    let app = configure(&storage).create();
+    app.scope(async || {
+        create!(Bookmark {
+            title: "Nightly database backups",
+            tags: "database,postgres",
+            owner: "Ryan",
+        })
+        .await?;
+
+        // A typo and the last word's prefix match, and the typed `tags:` filter isn't highlighted...
+        let terms = "bakcups nigh tags:database";
+        let found = Bookmark::search(terms).get().await?;
+        assert_eq!(found.len(), 1);
+        let highlighter = laravel_lexicon::highlighter::<Bookmark>(terms);
+        assert_eq!(
+            highlighter.highlight(&found[0].title, "<mark>", "</mark>"),
+            "<mark>Nightly</mark> database <mark>backups</mark>"
+        );
+        Ok(())
+    })
+    .await
+}

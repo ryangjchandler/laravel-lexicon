@@ -25,7 +25,7 @@ const TYPO: f32 = 0.25;
 
 /// How many typos a query word of `length` letters may hold to match: none below 5 letters, one
 /// below 9, and two from 9, as Meilisearch allows by default.
-fn typos_allowed(length: usize) -> u32 {
+pub(crate) fn typos_allowed(length: usize) -> u32 {
     match length {
         0..5 => 0,
         5..9 => 1,

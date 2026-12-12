@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use lexicon_engine::{
-    BoxFuture, Chunks, Document, Field, Host, Index, Lexicon, Operator, Options, Query, Ranking,
-    Result, Storage,
+    BoxFuture, Chunks, Document, Field, Highlighter, Host, Index, Lexicon, Operator, Options,
+    Query, Ranking, Result, Storage,
 };
 use serde_json::{Value as Json, json};
 
@@ -219,5 +219,128 @@ async fn engines_share_indexes_through_their_storage() -> Result<()> {
     assert!(writer.delete_index("posts").await?);
     assert!(storage.0.lock().unwrap().is_empty());
 
+    Ok(())
+}
+
+#[test]
+fn highlights_mark_the_words_a_search_matches() {
+    let mark =
+        |terms: &str, text: &str| Highlighter::new(terms, &["tags"]).highlight(text, "[", "]");
+
+    // Typos by length, never in the first letter, and a prefix only for the last word...
+    assert_eq!(mark("carbonnara", "Carbonara night"), "[Carbonara] night");
+    assert_eq!(mark("ramne broth", "Ramen broth"), "[Ramen] [broth]");
+    assert_eq!(mark("pho", "Pho or phi"), "[Pho] or phi");
+    assert_eq!(mark("xarbonara", "carbonara"), "carbonara");
+    assert_eq!(
+        mark("carbonara gua", "guanciale carbonara"),
+        "[guanciale] [carbonara]"
+    );
+    assert_eq!(
+        mark("gua carbonara", "guanciale carbonara"),
+        "guanciale [carbonara]"
+    );
+
+    // ...quoted words only as spelled, in order...
+    assert_eq!(
+        mark(
+            r#""point in time" backups"#,
+            "Point in time backups, in time"
+        ),
+        "[Point] [in] [time] [backups], in time"
+    );
+    assert_eq!(mark(r#""poin""#, "point"), "point");
+
+    // ...without the filters typed among the terms, and escaped for HTML.
+    assert_eq!(
+        mark("backups tags:database", "database backups"),
+        "database [backups]"
+    );
+    assert_eq!(
+        Highlighter::new("backups tags:database", &[]).highlight("database backups", "[", "]"),
+        "[database] [backups]"
+    );
+    assert_eq!(
+        mark("pasta", "<b>Pasta</b> & co"),
+        "&lt;b&gt;[Pasta]&lt;/b&gt; &amp; co"
+    );
+    assert_eq!(mark("crème", "Crème brûlée"), "[Crème] brûlée");
+
+    // A snippet keeps the window with the most distinct matches.
+    let text = "one two three four five rust six pasta seven eight nine ten";
+    let highlighter = Highlighter::new("rust pasta", &[]);
+    assert_eq!(
+        highlighter.snippet(text, 4, "[", "]"),
+        "…five [rust] six [pasta]…"
+    );
+    assert_eq!(
+        highlighter.snippet("no match here at all", 3, "[", "]"),
+        "no match here…"
+    );
+    assert_eq!(highlighter.snippet("rust here", 5, "[", "]"), "[rust] here");
+}
+
+/// The highlighter marks a word exactly when a search of the same terms finds it, so the two
+/// can't drift apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn highlights_agree_with_searches() -> Result<()> {
+    let lexicon = Arc::new(Lexicon::new(
+        Options::default(),
+        Memory::default(),
+        Tokio::default(),
+    ));
+    let index = index();
+    let words = [
+        "carbonara",
+        "carbonera",
+        "carbonaras",
+        "acrbonara",
+        "ramen",
+        "raemn",
+        "ramens",
+        "pho",
+        "phos",
+        "phi",
+        "guanciale",
+        "guancia",
+        "spaghetti",
+        "spagetti",
+        "spahgetti",
+        "lasagne",
+    ];
+    let documents = words
+        .iter()
+        .enumerate()
+        .map(|(id, word)| post(id as i64, word, "", 0))
+        .collect();
+    lexicon.upsert(&index, documents).await?;
+
+    for terms in [
+        "carbonara",
+        "ramen",
+        "raemn",
+        "pho",
+        "guan",
+        "spaghetti",
+        "spagheti",
+        "lasagna",
+        "carbon",
+    ] {
+        let found: HashSet<i64> = lexicon
+            .search(&index, &query(terms))
+            .await?
+            .keys
+            .iter()
+            .filter_map(Json::as_i64)
+            .collect();
+        let highlighter = Highlighter::new(terms, &[]);
+        let marked: HashSet<i64> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| !highlighter.matches(word).is_empty())
+            .map(|(id, _)| id as i64)
+            .collect();
+        assert_eq!(found, marked, "`{terms}`");
+    }
     Ok(())
 }
