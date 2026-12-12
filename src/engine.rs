@@ -215,12 +215,56 @@ pub(crate) fn query<'a>(
     search: &'a Search,
 ) -> laravel::Result<lexicon_engine::Query<'a>> {
     let model = index.model;
-    if let Some(option) = search.options.keys().next() {
+    if let Some(option) = search
+        .options
+        .keys()
+        .find(|option| !matches!(option.as_str(), "facets" | "facet_limit"))
+    {
         return Err(laravel::Error::msg(format!(
-            "Lexicon takes no engine options, so a search of `{model}` can't pass `{option}` to `options`; use \
-             `filter`, `order_by`, and `limit` instead"
+            "Lexicon takes only `facets` and `facet_limit` in `options`, so a search of `{model}` can't pass \
+             `{option}`; use `filter`, `order_by`, and `limit` instead"
         )));
     }
+    let names = || {
+        laravel::Error::msg(format!(
+            "`facets` in a search of `{model}` must be an array of field names, as in \
+             `json!({{\"facets\": [\"tags\"]}})`"
+        ))
+    };
+    let facets = match search.options.get("facets") {
+        None => Vec::new(),
+        Some(Json::Array(facets)) => facets
+            .iter()
+            .map(|facet| {
+                let name = facet.as_str().ok_or_else(names)?;
+                if !index
+                    .fields
+                    .iter()
+                    .any(|field| field.name == name && (field.filter || field.text.is_some()))
+                {
+                    return Err(laravel::Error::msg(format!(
+                        "a search of `{model}` can't count `{name}` as a facet; mark it \
+                         `#[search(filterable)]` to count its values, or `#[search]` to count its words"
+                    )));
+                }
+                Ok(name)
+            })
+            .collect::<laravel::Result<_>>()?,
+        Some(_) => return Err(names()),
+    };
+    let facet_limit = match search.options.get("facet_limit") {
+        None => None,
+        Some(limit) => Some(
+            limit
+                .as_u64()
+                .filter(|limit| (1..=1000).contains(limit))
+                .ok_or_else(|| {
+                    laravel::Error::msg(format!(
+                        "`facet_limit` in a search of `{model}` must be a whole number from 1 to 1000"
+                    ))
+                })?,
+        ),
+    };
     let by_text = !matches!(search.ranking, search::Ranking::Semantic { .. });
     if by_text && !index.fields.iter().any(|field| field.text.is_some()) {
         return Err(laravel::Error::msg(format!(
@@ -305,5 +349,7 @@ pub(crate) fn query<'a>(
             .collect(),
         offset: search.offset,
         limit: search.limit,
+        facets,
+        facet_limit,
     })
 }

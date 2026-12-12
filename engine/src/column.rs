@@ -171,6 +171,32 @@ impl Column {
         }
     }
 
+    /// Pass each value at `slots` to `count` with how many of them hold it, or once per slot for
+    /// a column that isn't text.
+    pub(crate) fn count<'a>(
+        &'a self,
+        slots: impl Iterator<Item = usize>,
+        mut count: impl FnMut(Value<'a>, u64),
+    ) {
+        if let Self::Text { texts, codes } = self {
+            let mut tally = vec![0_u64; texts.len()];
+            for slot in slots {
+                if let Some(seen) = tally.get_mut(codes[slot] as usize) {
+                    *seen += 1;
+                }
+            }
+            for (text, seen) in texts.iter().zip(tally) {
+                if seen > 0 {
+                    count(Value::Str(text), seen);
+                }
+            }
+            return;
+        }
+        for slot in slots {
+            count(self.get(slot), 1);
+        }
+    }
+
     pub(crate) fn get(&self, slot: usize) -> Value<'_> {
         match self {
             Self::Int { values, nulls } if !nulls[slot] => Value::Int(values[slot]),

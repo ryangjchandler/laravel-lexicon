@@ -157,6 +157,8 @@ fn query(terms: &str) -> Query<'_> {
         sort: Vec::new(),
         offset: 0,
         limit: None,
+        facets: Vec::new(),
+        facet_limit: None,
     }
 }
 

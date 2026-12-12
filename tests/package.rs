@@ -605,6 +605,118 @@ async fn searches_filter_by_fields_typed_in_the_terms() -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn searches_count_facets_across_every_match() -> laravel::Result<()> {
+    let storage = Storage::new();
+    // Three bookmarks compact into a segment and the fourth stays in memory, so the counts read
+    // both...
+    let app = configure(&storage)
+        .with_env("LEXICON_COMPACT_AFTER", "3")
+        .create();
+    let (mut offsite, restore) = app
+        .scope(async || {
+            create!(Bookmark {
+                title: "Nightly backups",
+                tags: "database,postgres",
+                owner: "Ryan",
+            })
+            .await?;
+            let offsite = create!(Bookmark {
+                title: "Offsite backups",
+                tags: "storage,s3",
+                owner: "Ryan",
+            })
+            .await?;
+            let restore = create!(Bookmark {
+                title: "Restoring backups",
+                tags: "ops",
+                owner: "Taylor",
+            })
+            .await?;
+            create!(Bookmark {
+                title: "Query tuning",
+                tags: "database,performance",
+                owner: "Taylor",
+            })
+            .await?;
+            Ok::<_, laravel::Error>((offsite, restore))
+        })
+        .await?;
+    app.tick("lexicon-refresh").await?;
+    app.scope(async || {
+        let facets = async |terms: &str, options: serde_json::Value| {
+            let raw = Bookmark::search(terms).options(options).raw().await?;
+            Ok::<_, laravel::Error>(raw["facets"].clone())
+        };
+        let counts = |pairs: &[(&str, u64)]| {
+            serde_json::Value::from(
+                pairs
+                    .iter()
+                    .map(|(value, count)| serde_json::json!({ "value": value, "count": count }))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        // A text field counts its words, and a filterable field its whole values, among every
+        // match, the most common first...
+        let all = facets("", serde_json::json!({ "facets": ["tags", "owner"] })).await?;
+        assert_eq!(
+            all["tags"],
+            counts(&[
+                ("database", 2),
+                ("ops", 1),
+                ("performance", 1),
+                ("postgres", 1),
+                ("s3", 1),
+                ("storage", 1),
+            ])
+        );
+        assert_eq!(all["owner"], counts(&[("Ryan", 2), ("Taylor", 2)]));
+        // ...up to `facet_limit`, and only of the documents that match the terms and filters.
+        let limited = serde_json::json!({ "facets": ["tags"], "facet_limit": 2 });
+        assert_eq!(
+            facets("", limited).await?["tags"],
+            counts(&[("database", 2), ("ops", 1)])
+        );
+        let owners = serde_json::json!({ "facets": ["owner"] });
+        assert_eq!(
+            facets("backups", owners.clone()).await?["owner"],
+            counts(&[("Ryan", 2), ("Taylor", 1)])
+        );
+        assert_eq!(
+            facets("tags:database", owners).await?["owner"],
+            counts(&[("Ryan", 1), ("Taylor", 1)])
+        );
+
+        // An edit counts only the newest copy of a document, and a deleted one counts no more...
+        update!(offsite {
+            tags: "database,s3"
+        })
+        .await?;
+        restore.delete().await?;
+        assert_eq!(
+            facets("backups", serde_json::json!({ "facets": ["tags"] })).await?["tags"],
+            counts(&[("database", 2), ("postgres", 1), ("s3", 1)])
+        );
+
+        // ...and a field that isn't marked, or an option Lexicon doesn't know, fails the search.
+        let error = Bookmark::search("backups")
+            .options(serde_json::json!({ "facets": ["id"] }))
+            .raw()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("can't count `id`"), "{error}");
+        let error = Bookmark::search("backups")
+            .options(serde_json::json!({ "matchingStrategy": "all" }))
+            .raw()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("`matchingStrategy`"), "{error}");
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn compaction_writes_segments_that_another_process_loads() -> laravel::Result<()> {
     let storage = Storage::new();
     let app = configure(&storage)
@@ -1347,6 +1459,14 @@ async fn with_a_server_url_the_server_runs_writes_and_searches() -> laravel::Res
         assert_filters_and_orders(ids).await?;
         assert_eq!(Post::search("pasta").paginate(2).await?.total(), 4);
         assert_eq!(Post::search("pasta category:soup").keys().await?, [ids[2]]);
+        let raw = Post::search("pasta")
+            .options(serde_json::json!({ "facets": ["category"] }))
+            .raw()
+            .await?;
+        assert_eq!(
+            raw["facets"]["category"],
+            serde_json::json!([{ "value": "pasta", "count": 3 }, { "value": "soup", "count": 1 }])
+        );
 
         let mut first = post("Sourdough starter", "Flour and water.", "bread", 1).await?;
         let second = post("Sourdough loaf", "Bake it hot.", "bread", 1).await?;

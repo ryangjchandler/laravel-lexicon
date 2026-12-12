@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value as Json};
 
@@ -232,6 +233,9 @@ pub(crate) struct TextIndex {
     documents: u32,
     /// Each word, field, and position of the document being inserted, reused between inserts.
     scratch: Vec<(u32, u16, u32)>,
+    /// The IDs of the words in each field, which a facet counts, found once for an index that
+    /// never changes.
+    field_words: OnceLock<Vec<Vec<u32>>>,
 }
 
 impl TextIndex {
@@ -258,6 +262,7 @@ impl TextIndex {
             total_lengths,
             documents: 0,
             scratch: Vec::new(),
+            field_words: OnceLock::new(),
         }
     }
 
@@ -465,6 +470,49 @@ impl TextIndex {
                 slot: 0,
                 bits: field_bits(self.fields.len()),
             }
+        }
+    }
+
+    /// Add to `counts` how many of the slots that `matched` holds have each word in the field at
+    /// `field`.
+    pub(crate) fn count_words<'a>(
+        &'a self,
+        field: usize,
+        matched: impl Fn(u32) -> bool,
+        counts: &mut HashMap<&'a str, u64>,
+    ) {
+        let mut count = |id: u32| {
+            // A document has one posting per word and field...
+            let found = self
+                .postings(id)
+                .filter(|posting| posting.field as usize == field && matched(posting.slot))
+                .count() as u64;
+            if found > 0 {
+                *counts.entry(self.words.name(id)).or_default() += found;
+            }
+        };
+        if self.removable {
+            for id in 0..self.frequencies.len() as u32 {
+                if self.frequencies[id as usize] > 0 {
+                    count(id);
+                }
+            }
+            return;
+        }
+        let lists = self.field_words.get_or_init(|| {
+            let mut lists = vec![Vec::new(); self.fields.len()];
+            for id in 0..self.frequencies.len() as u32 {
+                for posting in self.postings(id) {
+                    let list: &mut Vec<u32> = &mut lists[posting.field as usize];
+                    if list.last() != Some(&id) {
+                        list.push(id);
+                    }
+                }
+            }
+            lists
+        });
+        for id in &lists[field] {
+            count(*id);
         }
     }
 

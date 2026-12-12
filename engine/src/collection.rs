@@ -34,6 +34,9 @@ type Scored = (u32, u32, f32);
 /// A segment document's sign-bit distance from a query, its source, its row, and its slot.
 type Candidate = (u32, u32, u32, u32);
 
+/// How many values of each facet a search counts without `facet_limit`.
+const DEFAULT_FACET_LIMIT: u64 = 10;
+
 /// Damps the reciprocal rank fusion of a hybrid search, as the framework's engines do, so the
 /// first few ranks don't outweigh the rest.
 const RANK_CONSTANT: f64 = 60.0;
@@ -485,11 +488,14 @@ impl Collection {
         let mut total = 0_u64;
         let mut best: BinaryHeap<Hit<'_>> = BinaryHeap::with_capacity(end.min(4096) + 1);
         let mut scratch: Vec<Value<'_>> = Vec::with_capacity(sorts.len());
+        // Each match, by source then slot, for the facets to count...
+        let mut matched = Matched::new(&self.segments, self.memtable.len(), &search.facets);
         let mut consider = |source: u32, slot: u32, score: f32| {
             let Some(document) = admit(source, slot) else {
                 return;
             };
             total += 1;
+            matched.mark(source, slot);
             if end == 0 {
                 return;
             }
@@ -545,6 +551,9 @@ impl Collection {
                     consider(source, slot, similarity);
                 }
                 unscored = rest.len() as u64;
+                for (_, source, _, slot) in rest {
+                    matched.mark(source, slot);
+                }
             }
             Plan::Hybrid {
                 weights,
@@ -601,15 +610,109 @@ impl Collection {
         let found = best.into_sorted_vec();
         let page = found.get(offset..).unwrap_or_default();
         let keys = page.iter().map(|hit| hit.key.to_json()).collect();
-        let raw = json!({
+        let mut raw = json!({
             "hits": page
                 .iter()
                 .map(|hit| json!({ "key": hit.key.to_json(), "score": hit.score }))
                 .collect::<Vec<_>>(),
             "total": total,
         });
+        if !search.facets.is_empty() {
+            raw["facets"] = self.facets(index, search, &matched, &locate).into();
+        }
 
         (keys, total, raw)
+    }
+
+    /// Each facet's most common values among the matches, as `{"value": .., "count": ..}`, most
+    /// common first, then by value.
+    fn facets(
+        &self,
+        index: &Index,
+        search: &Query<'_>,
+        matched: &Matched,
+        locate: &dyn Fn(&str) -> Field,
+    ) -> Map<String, Json> {
+        let limit = usize::try_from(search.facet_limit.unwrap_or(DEFAULT_FACET_LIMIT))
+            .unwrap_or(usize::MAX);
+        let mut facets = Map::new();
+        for name in &search.facets {
+            let Some(field) = index.fields.iter().find(|field| field.name == *name) else {
+                continue;
+            };
+            let text = self.schema.text.iter().position(|text| text == name);
+            let mut counts: Vec<(Value<'_>, u64)> = match text {
+                // A field a search only matches as text counts its words...
+                Some(text) if !field.filter => {
+                    let mut words: HashMap<&str, u64> = HashMap::new();
+                    for (source, segment) in self.segments.iter().enumerate() {
+                        segment.text.count_words(
+                            text,
+                            |slot| matched.has(source, slot),
+                            &mut words,
+                        );
+                    }
+                    let memtable = self.segments.len();
+                    self.text
+                        .count_words(text, |slot| matched.has(memtable, slot), &mut words);
+                    words
+                        .into_iter()
+                        .map(|(word, count)| (Value::Str(word), count))
+                        .collect()
+                }
+                _ => {
+                    let column = locate(name);
+                    let mut values: HashMap<Counted<'_>, u64> = HashMap::new();
+                    let mut count = |value, seen| {
+                        if let Some(value) = Counted::of(value) {
+                            *values.entry(value).or_default() += seen;
+                        }
+                    };
+                    for (source, segment) in self.segments.iter().enumerate() {
+                        match column {
+                            Field::Column(column) => {
+                                segment.columns[column].count(matched.slots(source), &mut count);
+                            }
+                            _ => {
+                                for slot in matched.slots(source) {
+                                    count(
+                                        Doc::Segment(segment, slot).value(column, &self.schema),
+                                        1,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for slot in matched.slots(self.segments.len()) {
+                        if let Some(Entry {
+                            key,
+                            fields: Some(fields),
+                            ..
+                        }) = &self.memtable[slot]
+                        {
+                            count(Doc::Memtable(key, fields).value(column, &self.schema), 1);
+                        }
+                    }
+                    values
+                        .into_iter()
+                        .map(|(value, count)| (value.value(), count))
+                        .collect()
+                }
+            };
+            counts.sort_unstable_by(|left, right| {
+                right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0))
+            });
+            counts.truncate(limit);
+            facets.insert(
+                (*name).to_owned(),
+                counts
+                    .into_iter()
+                    .map(|(value, count)| json!({ "value": value.to_json(), "count": count }))
+                    .collect(),
+            );
+        }
+
+        facets
     }
 
     /// Each source and slot whose text matches `terms`, with its BM25 score.
@@ -842,6 +945,98 @@ pub(crate) fn plan(index: &Index, search: &Query<'_>) -> Result<Plan> {
             text_weight: *text_weight,
             semantic_weight: *semantic_weight,
         }),
+    }
+}
+
+/// The slots a search matched in each source, the memtable's last, kept only for a search that
+/// counts facets.
+struct Matched(Vec<Vec<u64>>);
+
+impl Matched {
+    fn new(segments: &[Arc<Segment>], memtable: usize, facets: &[&str]) -> Self {
+        if facets.is_empty() {
+            return Self(Vec::new());
+        }
+        Self(
+            segments
+                .iter()
+                .map(|segment| segment.len())
+                .chain([memtable])
+                .map(|slots| vec![0; slots.div_ceil(64)])
+                .collect(),
+        )
+    }
+
+    fn mark(&mut self, source: u32, slot: u32) {
+        let source = if source == MEMTABLE {
+            self.0.len().wrapping_sub(1)
+        } else {
+            source as usize
+        };
+        if let Some(bits) = self.0.get_mut(source) {
+            bits[slot as usize / 64] |= 1 << (slot % 64);
+        }
+    }
+
+    fn has(&self, source: usize, slot: u32) -> bool {
+        self.0
+            .get(source)
+            .and_then(|bits| bits.get(slot as usize / 64))
+            .is_some_and(|word| word & (1 << (slot % 64)) != 0)
+    }
+
+    fn slots(&self, source: usize) -> impl Iterator<Item = usize> + '_ {
+        self.0
+            .get(source)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .flat_map(|(at, word)| {
+                let mut rest = *word;
+                std::iter::from_fn(move || {
+                    let bit = (rest != 0).then(|| rest.trailing_zeros() as usize)?;
+                    rest &= rest - 1;
+                    Some(at * 64 + bit)
+                })
+            })
+    }
+}
+
+/// A facet's value, which counts alike however a document stored it: a float that is a whole
+/// number counts as that integer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Counted<'a> {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(u64),
+    Str(&'a str),
+}
+
+impl<'a> Counted<'a> {
+    /// The value to count, or `None` for `null`, an array, or an object.
+    fn of(value: Value<'a>) -> Option<Self> {
+        Some(match value {
+            Value::Bool(value) => Self::Bool(value),
+            Value::Int(value) => Self::Int(value),
+            Value::Uint(value) => Self::Uint(value),
+            Value::Float(value) if value.fract() == 0.0 && value.abs() < 9.0e18 => {
+                Self::Int(value as i64)
+            }
+            Value::Float(value) => Self::Float(value.to_bits()),
+            Value::Str(text) => Self::Str(text),
+            Value::Null | Value::Json(_) => return None,
+        })
+    }
+
+    const fn value(self) -> Value<'a> {
+        match self {
+            Self::Bool(value) => Value::Bool(value),
+            Self::Int(value) => Value::Int(value),
+            Self::Uint(value) => Value::Uint(value),
+            Self::Float(bits) => Value::Float(f64::from_bits(bits)),
+            Self::Str(text) => Value::Str(text),
+        }
     }
 }
 

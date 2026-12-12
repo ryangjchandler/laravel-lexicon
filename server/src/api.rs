@@ -643,6 +643,9 @@ enum Op {
     NotIn,
 }
 
+/// At most how many values of each facet a search may ask for.
+const MAX_FACET_LIMIT: u64 = 1000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchRequest {
@@ -665,6 +668,10 @@ pub(crate) struct SearchRequest {
     #[serde(default)]
     offset: u64,
     limit: Option<u64>,
+    /// The fields to count values of across every match.
+    #[serde(default)]
+    facets: Vec<String>,
+    facet_limit: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -776,6 +783,22 @@ pub(crate) fn query<'a>(index: &Index, body: &'a SearchRequest) -> ApiResult<Que
         });
     }
 
+    for facet in &body.facets {
+        if !field(facet).is_some_and(|field| field.text || field.filter) {
+            return Err(invalid(format!(
+                "`{facet}` can't be a facet; set `\"filter\": true` or `\"text\": true` on it in the settings"
+            )));
+        }
+    }
+    if body
+        .facet_limit
+        .is_some_and(|limit| !(1..=MAX_FACET_LIMIT).contains(&limit))
+    {
+        return Err(invalid(format!(
+            "`facet_limit` must be from 1 to {MAX_FACET_LIMIT}"
+        )));
+    }
+
     let ranking = match body.ranking {
         RankingKind::Text => Ranking::Text,
         RankingKind::Semantic => Ranking::Semantic {
@@ -796,14 +819,21 @@ pub(crate) fn query<'a>(index: &Index, body: &'a SearchRequest) -> ApiResult<Que
         sort,
         offset: body.offset,
         limit: body.limit,
+        facets: body.facets.iter().map(String::as_str).collect(),
+        facet_limit: body.facet_limit,
     })
 }
 
 /// A search's response body.
 pub(crate) fn respond(results: lexicon_engine::Results) -> Value {
-    json!({
+    let mut body = json!({
         "keys": results.keys,
         "total": results.total,
         "hits": results.raw.get("hits").cloned().unwrap_or_default(),
-    })
+    });
+    if let Some(facets) = results.raw.get("facets") {
+        body["facets"] = facets.clone();
+    }
+
+    body
 }

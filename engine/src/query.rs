@@ -55,6 +55,11 @@ pub struct Query<'a> {
     pub offset: u64,
     /// At most how many documents to return, or 1,000.
     pub limit: Option<u64>,
+    /// The fields to count values of across every match, for `raw`'s `facets`. A field that a
+    /// search filters by counts its whole values; a field it only matches as text counts its words.
+    pub facets: Vec<&'a str>,
+    /// At most how many values to count of each facet, the most common first, or 10.
+    pub facet_limit: Option<u64>,
 }
 
 /// How a search orders the documents that match.

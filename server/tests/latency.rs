@@ -140,6 +140,8 @@ fn query(body: &Value) -> Query<'_> {
             .collect(),
         offset: 0,
         limit: body["limit"].as_u64(),
+        facets: Vec::new(),
+        facet_limit: None,
     }
 }
 

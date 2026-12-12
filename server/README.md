@@ -139,8 +139,9 @@ Every body is JSON. Errors return `{"error": "..."}` with a 4xx or 5xx status.
   "filters": [{ "field": "views", "op": "ge", "value": 10 }],
   "sort": [{ "field": "views", "descending": true }],
   "offset": 0,
-  "limit": 20
+  "limit": 20,
+  "facets": ["tags"]
 }
 ```
 
-`q` takes quoted phrases and field filters, such as `tags:database`. `ranking` is `text`, `semantic`, or `hybrid`. The last two need `vector`, the embedding of `q`, and also take `min_similarity`, `text_weight`, and `semantic_weight`. The filter `op` values are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, and `not_in`. Filters and sorts may name the key, or a field marked `filter` or `sort`. Without `limit`, a search returns up to 1,000 keys.
+`q` takes quoted phrases and field filters, such as `tags:database`. `ranking` is `text`, `semantic`, or `hybrid`. The last two need `vector`, the embedding of `q`, and also take `min_similarity`, `text_weight`, and `semantic_weight`. The filter `op` values are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, and `not_in`. Filters and sorts may name the key, or a field marked `filter` or `sort`. Without `limit`, a search returns up to 1,000 keys. `facets` names fields to count values of across every match, which the response returns as `"facets": {"tags": [{"value": "database", "count": 12}, ...]}`, the most common first: a field marked `filter` counts its whole values, and a field marked only `text` counts its words. `facet_limit`, from 1 to 1,000, sets how many values each returns, 10 by default.

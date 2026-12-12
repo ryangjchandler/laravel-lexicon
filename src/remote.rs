@@ -200,6 +200,10 @@ impl Engine for RemoteEngine {
         if let Some(limit) = query.limit {
             body["limit"] = json!(limit);
         }
+        if !query.facets.is_empty() {
+            body["facets"] = json!(query.facets);
+            body["facet_limit"] = json!(query.facet_limit);
+        }
         match query.ranking {
             Ranking::Text => {}
             Ranking::Semantic {
@@ -236,7 +240,12 @@ impl Engine for RemoteEngine {
         let keys = found["keys"].as_array().cloned().unwrap_or_default();
         let total = found["total"].as_u64().unwrap_or_default();
 
-        Ok(Hits::new(keys, total).raw(json!({ "hits": found["hits"], "total": total })))
+        let mut raw = json!({ "hits": found["hits"], "total": total });
+        if let Some(facets) = found.get("facets") {
+            raw["facets"] = facets.clone();
+        }
+
+        Ok(Hits::new(keys, total).raw(raw))
     }
 
     async fn flush(&self, index: &Index) -> laravel::Result<()> {

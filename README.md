@@ -89,6 +89,24 @@ for post in posts.items() {
 
 Both escape the text for HTML, and `snippet` returns the 20 words around the most matches, with `…` where it cut the text. `highlighter.matches(&text)` returns the matches' byte ranges instead, to mark them some other way.
 
+### Facets
+
+Pass `facets` to count the values of fields across every match, such as tags to show beside the results with their counts. `raw` returns each field's most common values first, 10 by default or up to `facet_limit`:
+
+```rust
+use serde_json::json;
+
+let response = Bookmark::search("backups")
+    .options(json!({ "facets": ["tags", "owner"], "facet_limit": 20 }))
+    .raw()
+    .await?;
+
+// [{"value": "database", "count": 12}, {"value": "s3", "count": 4}, ...]
+let tags = &response["facets"]["tags"];
+```
+
+A field marked `#[search]` counts its words, so tags joined into one field count each tag, and a reader's pick goes back into the terms as `tags:database`. A `filterable` field counts its whole values, which `owner:"taylor"` filters by. Counts cover every match of the terms and filters, not only the page, and add about 1 to 2 ms per field when a search matches 100,000 documents.
+
 ## Semantic search
 
 Declare your model's embeddings and register an embedder, as [Laravel's search guide](https://laravel.com/rust/docs/search#embedding-your-models) describes, then run `search:import` to embed your existing rows:
